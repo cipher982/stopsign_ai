@@ -2,7 +2,7 @@
 Vehicle Image Clustering & LLM Labeling Pipeline
 
 Clusters ~52k existing vehicle images using DINOv2 embeddings + HDBSCAN,
-then labels cluster representatives with OpenAI GPT-5.2 vision.
+then labels cluster representatives with a vision LLM via OpenRouter (default z-ai/glm-5.3-flash).
 
 Usage:
     uv run --extra clustering --extra db --extra storage python scripts/cluster_vehicles.py run-all
@@ -505,17 +505,17 @@ MAX_LABEL_RETRIES = 2
 @cli.command()
 @click.option("--cache-dir", default="./image_cache", help="Local image cache directory")
 @click.option("--max-clusters", default=0, help="Max clusters to label (0 = all)")
-@click.option("--model", default="gpt-5.2", help="OpenAI vision model")
+@click.option("--model", default="z-ai/glm-5.3-flash", help="OpenRouter vision model")
 def label(cache_dir: str, max_clusters: int, model: str):
-    """Stage 4: Label cluster representatives with OpenAI vision."""
+    """Stage 4: Label cluster representatives with a vision LLM via OpenRouter."""
     from openai import OpenAI
 
     cache = Path(cache_dir)
-    api_key = os.environ.get("OPENAI_API_KEY")
+    api_key = os.environ.get("OPENROUTER_API_KEY")
     if not api_key:
-        raise click.ClickException("OPENAI_API_KEY environment variable is required")
+        raise click.ClickException("OPENROUTER_API_KEY environment variable is required")
 
-    client = OpenAI(api_key=api_key)
+    client = OpenAI(base_url="https://openrouter.ai/api/v1", api_key=api_key)
 
     db_url = get_db_url()
     Session, _engine = make_session(db_url)
@@ -655,7 +655,7 @@ def label(cache_dir: str, max_clusters: int, model: str):
 @click.option("--umap-dims", default=15, help="UMAP target dimensions (0 to skip)")
 @click.option("--umap-neighbors", default=30, help="UMAP n_neighbors")
 @click.option("--max-clusters", default=0, help="Max clusters to label (0 = all)")
-@click.option("--model", default="gpt-5.2", help="OpenAI vision model")
+@click.option("--model", default="z-ai/glm-5.3-flash", help="OpenRouter vision model")
 @click.option("--model-name", default="dinov2-small", help="Embedding model identifier")
 @click.pass_context
 def run_all(

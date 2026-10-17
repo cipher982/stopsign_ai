@@ -5,7 +5,7 @@
 # scripts/label_passes.py is idempotent and resumable. Roughly 210 new
 # passes/day, about $0.08/day at current pricing.
 #
-# Secrets (DB_URL, BREMEN_MINIO_*, OPENAI_API_KEY) live in the `stopsign-ai`
+# Secrets (DB_URL, BREMEN_MINIO_*, OPENROUTER_API_KEY) live in the `stopsign-ai`
 # Infisical project and are injected at runtime via `infisical run`, using the
 # same Universal Auth machine identity the web/analyzer containers use
 # (INFISICAL_CLIENT_ID + INFISICAL_CLIENT_SECRET in the main stack .env).

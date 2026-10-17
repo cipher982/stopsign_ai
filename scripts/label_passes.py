@@ -1,9 +1,14 @@
 """
 Label-Everything Pipeline
 
-Labels every vehicle_passes image with an OpenAI vision model (structured
-output, strict json_schema) and writes the results to a new `vehicle_labels`
-table (does NOT touch vehicle_attributes / the cluster pipeline).
+Labels every vehicle_passes image with a vision LLM (structured output, strict
+json_schema) and writes the results to a new `vehicle_labels` table (does NOT
+touch vehicle_attributes / the cluster pipeline).
+
+Model calls go through OpenRouter, not OpenAI: the original pipeline ran on a
+Zeta-billed OpenAI key (retired 2026-10-16). The default model is chosen by a
+cheap-frontier-vs-accuracy bake-off against the existing labels; swap it with
+`--model` (any OpenRouter vision model that supports strict json_schema).
 
 Standalone script style mirrors scripts/cluster_vehicles.py: no import of
 stopsign.settings or stopsign.telemetry, raw SQL for the new table, its own
@@ -37,7 +42,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
-# Closed vocabularies (enforced via OpenAI structured output json_schema)
+# Closed vocabularies (enforced via strict structured output json_schema)
 # ---------------------------------------------------------------------------
 VEHICLE_TYPES = [
     "sedan",
@@ -101,12 +106,18 @@ MAKES = [
     "unknown",
 ]
 
-DEFAULT_MODEL = "gpt-5.6-luna"
+DEFAULT_MODEL = "z-ai/glm-5.3-flash"
 PROMPT_VERSION = 1
 
-# $/token, used only for the running cost estimate in progress logs.
-PRICE_PER_INPUT_TOKEN = 0.20 / 1_000_000
-PRICE_PER_OUTPUT_TOKEN = 1.20 / 1_000_000
+# OpenRouter list prices ($/token), used only for the running cost estimate in
+# progress logs. Add a row when changing model; DEFAULT_PRICE covers the rest.
+MODEL_PRICES = {
+    "z-ai/glm-5.3-flash": (0.016 / 1_000_000, 0.20 / 1_000_000),
+    "qwen/qwen3-vl-30b-a3b-instruct": (0.15 / 1_000_000, 0.60 / 1_000_000),
+    "google/gemini-3.1-flash-lite": (0.25 / 1_000_000, 1.50 / 1_000_000),
+    "openai/gpt-5.6-luna": (0.20 / 1_000_000, 1.20 / 1_000_000),
+}
+DEFAULT_PRICE = (0.20 / 1_000_000, 1.20 / 1_000_000)
 
 SYSTEM_PROMPT = (
     "You label vehicle crops from a fixed traffic camera at a residential stop "
@@ -231,11 +242,15 @@ def get_db_url() -> str:
     return url
 
 
-def get_openai_api_key() -> str:
-    key = os.environ.get("OPENAI_API_KEY")
+def get_llm_api_key() -> str:
+    key = os.environ.get("OPENROUTER_API_KEY")
     if not key:
-        raise click.ClickException("OPENAI_API_KEY environment variable is required")
+        raise click.ClickException("OPENROUTER_API_KEY environment variable is required")
     return key
+
+
+def price_for(model: str) -> tuple[float, float]:
+    return MODEL_PRICES.get(model, DEFAULT_PRICE)
 
 
 def get_bremen_client() -> Minio:
@@ -325,8 +340,9 @@ def select_passes_sync(engine: Engine, limit: int, pass_ids: list[int] | None) -
 
 
 class Stats:
-    def __init__(self, total: int):
+    def __init__(self, total: int, prices: tuple[float, float]):
         self.total = total
+        self.price_in, self.price_out = prices
         self.done = 0
         self.labeled = 0
         self.skipped_no_image = 0
@@ -338,7 +354,7 @@ class Stats:
 
     @property
     def cost(self) -> float:
-        return self.tokens_in * PRICE_PER_INPUT_TOKEN + self.tokens_out * PRICE_PER_OUTPUT_TOKEN
+        return self.tokens_in * self.price_in + self.tokens_out * self.price_out
 
     async def record(self, *, labeled=False, skipped_no_image=False, failed: tuple[int, str] | None = None):
         async with self.lock:
@@ -366,7 +382,7 @@ class Stats:
 
 
 # ---------------------------------------------------------------------------
-# OpenAI call with retry/backoff
+# LLM call with retry/backoff
 # ---------------------------------------------------------------------------
 
 
@@ -390,7 +406,7 @@ async def label_image(
     image_b64: str,
     pass_id: int,
 ) -> tuple[dict, int, int]:
-    """Call OpenAI vision with the strict json_schema. Returns (parsed, tokens_in, tokens_out).
+    """Call the vision LLM with the strict json_schema. Returns (parsed, tokens_in, tokens_out).
 
     One retry on schema-validation/parse failure. 429/5xx get exponential
     backoff honoring Retry-After, up to MAX_API_ATTEMPTS total attempts.
@@ -461,7 +477,7 @@ async def process_pass(
     image_path: str,
     *,
     minio_client: Minio,
-    openai_client: AsyncOpenAI | None,
+    llm_client: AsyncOpenAI | None,
     io_sem: asyncio.Semaphore,
     llm_sem: asyncio.Semaphore,
     engine: Engine,
@@ -486,7 +502,7 @@ async def process_pass(
     image_b64 = base64.b64encode(image_bytes).decode("utf-8")
 
     try:
-        parsed, tokens_in, tokens_out = await label_image(openai_client, llm_sem, model, detail, image_b64, pass_id)
+        parsed, tokens_in, tokens_out = await label_image(llm_client, llm_sem, model, detail, image_b64, pass_id)
     except Exception as e:
         logger.warning(f"pass {pass_id}: labeling failed after retries: {e}")
         await stats.record(failed=(pass_id, str(e)))
@@ -530,7 +546,7 @@ async def process_pass(
 
 async def run(limit: int, concurrency: int, model: str, pass_ids: list[int] | None, dry_run: bool, detail: str):
     db_url = get_db_url()
-    openai_api_key = None if dry_run else get_openai_api_key()
+    llm_api_key = None if dry_run else get_llm_api_key()
     engine = make_engine(db_url)
 
     rows = await asyncio.to_thread(select_passes_sync, engine, limit, pass_ids)
@@ -541,18 +557,18 @@ async def run(limit: int, concurrency: int, model: str, pass_ids: list[int] | No
         return
 
     minio_client = get_bremen_client()
-    openai_client = AsyncOpenAI(api_key=openai_api_key) if not dry_run else None
+    llm_client = AsyncOpenAI(base_url="https://openrouter.ai/api/v1", api_key=llm_api_key) if not dry_run else None
 
     io_sem = asyncio.Semaphore(20)
     llm_sem = asyncio.Semaphore(concurrency)
-    stats = Stats(total=len(rows))
+    stats = Stats(total=len(rows), prices=price_for(model))
 
     tasks = [
         process_pass(
             pass_id,
             image_path,
             minio_client=minio_client,
-            openai_client=openai_client,
+            llm_client=llm_client,
             io_sem=io_sem,
             llm_sem=llm_sem,
             engine=engine,
@@ -585,13 +601,13 @@ async def run(limit: int, concurrency: int, model: str, pass_ids: list[int] | No
 
 @click.command()
 @click.option("--limit", default=0, type=int, help="Max passes to label (0 = all).")
-@click.option("--concurrency", default=50, type=int, help="Max concurrent OpenAI calls.")
-@click.option("--model", default=DEFAULT_MODEL, help="OpenAI vision model.")
+@click.option("--concurrency", default=50, type=int, help="Max concurrent LLM calls.")
+@click.option("--model", default=DEFAULT_MODEL, help="OpenRouter vision model.")
 @click.option("--pass-ids", default=None, help="Comma-separated vehicle_pass ids; overrides selection.")
 @click.option("--dry-run", is_flag=True, default=False, help="Select + fetch images + build requests, no API calls.")
 @click.option("--detail", type=click.Choice(["low", "auto"]), default="auto", help="Vision image detail level.")
 def main(limit: int, concurrency: int, model: str, pass_ids: str | None, dry_run: bool, detail: str):
-    """Label every unlabeled vehicle_passes image with an OpenAI vision model."""
+    """Label every unlabeled vehicle_passes image with a vision LLM."""
     parsed_ids = None
     if pass_ids:
         parsed_ids = [int(x.strip()) for x in pass_ids.split(",") if x.strip()]
