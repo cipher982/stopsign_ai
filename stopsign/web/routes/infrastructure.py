@@ -10,6 +10,7 @@ from pathlib import Path
 
 import redis
 from fastapi import APIRouter
+from fastapi import Depends
 from fastapi import Request
 from fastapi.responses import FileResponse
 from fastapi.responses import HTMLResponse
@@ -28,6 +29,7 @@ from stopsign.settings import MINIO_BUCKET
 from stopsign.settings import MINIO_ENDPOINT
 from stopsign.settings import MINIO_SECRET_KEY
 from stopsign.settings import REDIS_URL
+from stopsign.web.auth import require_debug_admin
 from stopsign.web.services.images import THUMBNAIL_VARIANT
 
 logger = logging.getLogger(__name__)
@@ -195,7 +197,7 @@ async def sitemap():
     return FileResponse("static/sitemap.xml", media_type="application/xml")
 
 
-@router.get("/debug-performance")
+@router.get("/debug-performance", dependencies=[Depends(require_debug_admin)])
 async def debug_performance(request: Request):
     import psutil
 

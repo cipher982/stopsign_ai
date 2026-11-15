@@ -101,7 +101,7 @@ async def get_recent_vehicle_passes(request: Request):
         logger.error(f"Error in get_recent_vehicle_passes: {str(e)}")
         from fastapi.responses import HTMLResponse
 
-        return HTMLResponse(f'<div id="recentPasses"><p>Error: {str(e)}</p></div>')
+        return HTMLResponse('<div id="recentPasses"><p>Recent passes unavailable.</p></div>')
 
 
 @router.get("/api/worst-passes")
@@ -148,7 +148,7 @@ async def get_worst_passes(request: Request):
         logger.error(f"Error in get_worst_passes: {str(e)}")
         from fastapi.responses import HTMLResponse
 
-        return HTMLResponse(f'<div id="worstPasses"><p>Error: {str(e)}</p></div>')
+        return HTMLResponse('<div id="worstPasses"><p>Worst passes unavailable.</p></div>')
 
 
 @router.get("/api/best-passes")
@@ -195,7 +195,7 @@ async def get_best_passes(request: Request):
         logger.error(f"Error in get_best_passes: {str(e)}")
         from fastapi.responses import HTMLResponse
 
-        return HTMLResponse(f'<div id="bestPasses"><p>Error: {str(e)}</p></div>')
+        return HTMLResponse('<div id="bestPasses"><p>Best passes unavailable.</p></div>')
 
 
 @router.get("/api/behavior")

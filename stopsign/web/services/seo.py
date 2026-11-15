@@ -24,11 +24,6 @@ PAGE_METADATA = {
         "url": f"{BASE_URL}/vehicles",
         "image": f"{BASE_URL}/static/screenshot_afternoon.jpg",
     },
-    "debug": {
-        "description": "Debug interface for Stop Sign Nanny AI traffic monitoring system configuration and zone adjustment.",
-        "url": f"{BASE_URL}/debug",
-        "image": f"{BASE_URL}/static/screenshot_afternoon.jpg",
-    },
 }
 
 

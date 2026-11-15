@@ -6,12 +6,14 @@ import os
 import time
 
 from fastapi import APIRouter
+from fastapi import Depends
 from fastapi import Request
 from fastapi.responses import HTMLResponse
 
 from stopsign.database import Database
 from stopsign.settings import DB_URL
 from stopsign.web.app import templates
+from stopsign.web.auth import require_debug_admin
 from stopsign.web.services.images import resolve_image_url
 from stopsign.web.services.passes import build_recent_pass_items
 from stopsign.web.services.scoring import get_speed_color
@@ -378,23 +380,19 @@ async def about(request: Request):
     )
 
 
-@router.get("/debug")
+@router.get("/debug", dependencies=[Depends(require_debug_admin)])
 async def debug_page(request: Request):
-    meta = PAGE_METADATA["debug"]
     return templates.TemplateResponse(
         "debug.html",
         {
             "request": request,
             "active_page": "debug",
             "meta_title": "Stop Sign Debug",
-            "meta_description": meta["description"],
-            "canonical_url": meta["url"],
-            "meta_image": meta["image"],
         },
     )
 
 
-@router.get("/debug-perf")
+@router.get("/debug-perf", dependencies=[Depends(require_debug_admin)])
 async def debug_perf_page(request: Request):
     return templates.TemplateResponse(
         "debug_perf.html",

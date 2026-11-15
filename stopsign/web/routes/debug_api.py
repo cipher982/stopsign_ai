@@ -9,15 +9,17 @@ from pathlib import Path
 
 import redis
 from fastapi import APIRouter
+from fastapi import Depends
 from fastapi import Request
 
 from stopsign.config import Config
 from stopsign.settings import FRAME_METADATA_KEY
 from stopsign.settings import REDIS_URL
+from stopsign.web.auth import require_debug_admin
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter()
+router = APIRouter(dependencies=[Depends(require_debug_admin)])
 
 # Debug harness captures land here (shared storage volume, readable from the host)
 HARNESS_LOG_DIR = Path("/app/data/debug-logs")

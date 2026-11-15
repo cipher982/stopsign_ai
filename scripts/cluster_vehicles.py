@@ -123,12 +123,15 @@ def make_session(db_url: str):
 
 
 def get_bremen_client() -> Minio:
+    access_key = os.environ.get("BREMEN_MINIO_ACCESS_KEY")
+    if not access_key:
+        raise click.ClickException("BREMEN_MINIO_ACCESS_KEY environment variable is required")
     secret_key = os.environ.get("BREMEN_MINIO_SECRET_KEY")
     if not secret_key:
         raise click.ClickException("BREMEN_MINIO_SECRET_KEY environment variable is required")
     return Minio(
         os.environ.get("BREMEN_MINIO_ENDPOINT", "100.98.103.56:9000"),
-        access_key=os.environ.get("BREMEN_MINIO_ACCESS_KEY", "root"),
+        access_key=access_key,
         secret_key=secret_key,
         secure=False,
     )

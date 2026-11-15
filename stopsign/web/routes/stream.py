@@ -3,9 +3,11 @@
 import os
 
 from fastapi import APIRouter
+from fastapi import Depends
 from fastapi import Request
 
 from stopsign.web.app import templates
+from stopsign.web.auth import require_debug_admin
 
 router = APIRouter()
 
@@ -15,7 +17,7 @@ async def load_video(request: Request):
     return templates.TemplateResponse("partials/video.html", {"request": request})
 
 
-@router.get("/check-stream")
+@router.get("/check-stream", dependencies=[Depends(require_debug_admin)])
 async def check_stream(request: Request):
     from stopsign.web.app import STREAM_FS_PATH
 

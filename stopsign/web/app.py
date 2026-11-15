@@ -7,6 +7,7 @@ import time
 from pathlib import Path
 
 import uvicorn
+from fastapi import Depends
 from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
@@ -18,6 +19,8 @@ from stopsign.settings import LOCAL_IMAGE_DIR
 from stopsign.settings import STREAM_DIR
 from stopsign.telemetry import get_tracer
 from stopsign.telemetry import setup_web_server_telemetry
+from stopsign.web.auth import is_debug_enabled
+from stopsign.web.auth import require_debug_admin
 from stopsign.web.middleware import add_cache_headers
 from stopsign.web.services.clips import CLIP_DIR
 from stopsign.web.services.clips import clip_worker_loop
@@ -73,7 +76,12 @@ templates.env.globals["public_stream_url"] = PUBLIC_STREAM_URL
 
 def create_app() -> FastAPI:
     """Create and configure the FastAPI application."""
-    app = FastAPI(docs_url=None, redoc_url=None)
+    debug_enabled = is_debug_enabled()
+    app = FastAPI(
+        docs_url="/docs" if debug_enabled else None,
+        redoc_url="/redoc" if debug_enabled else None,
+        openapi_url="/openapi.json" if debug_enabled else None,
+    )
 
     # Static mounts
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
@@ -113,7 +121,8 @@ def create_app() -> FastAPI:
     app.include_router(api_router)
     app.include_router(stream_router)
     app.include_router(health_router)
-    app.include_router(debug_api_router)
+    if debug_enabled:
+        app.include_router(debug_api_router, dependencies=[Depends(require_debug_admin)])
     app.include_router(infra_router)
 
     @app.on_event("startup")
