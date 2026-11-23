@@ -31,6 +31,8 @@
   <button id="reset">Reset</button>
   <button id="mark" style="background:#a00;color:#fff;font-weight:bold;border-color:#f44">MARK JUMP</button>
   <label><input type="checkbox" id="autoSave" checked> auto-save to server (60s)</label>
+  <label>admin token <input type="password" id="token" autocomplete="off" size="16"></label>
+  <span id="saveStatus"></span>
   <span id="status">starting…</span>
 </div>
 <video id="v" controls autoplay muted playsinline style="aspect-ratio:16/9"></video>
@@ -289,15 +291,33 @@
       })
     };
   }
+  // /debug/harness/log needs the STOPSIGN_ADMIN_TOKEN bearer (require_debug_admin).
+  // The operator pastes it into the field; it stays in this tab's sessionStorage.
+  var TOKEN_KEY = 'stopsign.adminToken';
+  try { $('token').value = sessionStorage.getItem(TOKEN_KEY) || ''; } catch (e) {}
+  $('token').addEventListener('input', function () {
+    try { sessionStorage.setItem(TOKEN_KEY, $('token').value.trim()); } catch (e) {}
+  });
+  function saveHeaders() {
+    var h = { 'Content-Type': 'application/json' };
+    var token = $('token').value.trim();
+    if (token) h.Authorization = 'Bearer ' + token;
+    return h;
+  }
   function saveToServer() {
     if (!LOG.length) return;
     fetch('/debug/harness/log', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: saveHeaders(),
       body: JSON.stringify({ runId: runId, log: LOG })
-    }).then(function (r) { return r.json(); })
-      .then(function (j) { push('saved', { path: j.saved || j.error }); })
-      .catch(function (err) { push('saved', { error: String(err) }); });
+    }).then(function (r) {
+      return r.json().catch(function () { return {}; }).then(function (j) {
+        var result = j.saved || j.error || j.detail || '';
+        $('saveStatus').textContent = 'save ' + r.status + (result ? ' ' + result : '');
+        $('saveStatus').className = r.ok && j.saved ? '' : 'err';
+        push('saved', { status: r.status, path: result });
+      });
+    }).catch(function (err) { push('saved', { error: String(err) }); });
   }
   setInterval(function () {
     if ($('autoSave').checked && Date.now() - lastSave > 60000) { lastSave = Date.now(); saveToServer(); }
@@ -308,7 +328,7 @@
     if (body.length > 55000) body = JSON.stringify(trimmedCopy());
     fetch('/debug/harness/log', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: saveHeaders(),
       body: body,
       keepalive: true
     }).catch(function () {});
