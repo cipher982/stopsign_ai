@@ -21,17 +21,15 @@ All four images build from the same Stop Sign checkout and Compose project. The 
 - **Labeling**: `scripts/label_passes.py` — resumable, idempotent, 50-way concurrent; ~$0.00004/pass (`z-ai/glm-5.3-flash` via OpenRouter, chosen by a bake-off on 2026-10-16); needs DB_URL, OPENROUTER_API_KEY, BREMEN_MINIO_* env and `--extra db --extra storage --extra labeling`. Incremental: `scripts/label_increment.sh` runs daily via cube cron (~210 passes/day ≈ $0.01/day); it pulls DB_URL/OPENROUTER_API_KEY/BREMEN_MINIO_* from the `stopsign-ai` Infisical project at runtime via `infisical run` (same Universal Auth machine identity as the containers), logs to `/home/drose/manual-apps/stopsign/logs/label_increment.log`. Moved off OpenAI on 2026-10-16: the old key was a Zeta-billed key that got revoked, freezing labels for a day.
 - **Env**: Infisical `DB_URL` injects restricted owner/login `stopsign_app` into analyzer + web. The old shared-superuser URL is a bounded rollback artifact through 2026-08-05, not an app credential.
 
-### MinIO S3 (clifford, NOT cube)
-- **Endpoint**: `minio-nwcs0c4g0w8gcgow0gscgckg.5.161.97.53.sslip.io`; public `https://api.files.drose.io`
-- **App**: estate `object-storage` on clifford (`/home/drose/manual-apps/object-storage`, compose project `object-storage`, stable container `minio`)
-- **Bucket**: `vehicle-images` — ~1.5 GiB / 119k+ images as of Dec 2025 (`mc ls` for current)
-- **Format**: cropped JPEGs `vehicle_{uuid}_{timestamp}.jpg`; DB `image_path` = `minio://vehicle-images/vehicle_*.jpg`
+### Images (Bremen NAS MinIO, NOT clifford)
+- **Bucket**: `vehicle-images` (clips: `vehicle-clips`) on the Bremen NAS MinIO, env `BREMEN_MINIO_*`
+- **Format**: cropped JPEGs `vehicle_{uuid}_{timestamp}.jpg`. `image_path` is `local://…` until the upload lands, then `stopsign/image_storage.py` rewrites it to `bremen://…`; `minio://` is the pre-August-2026 clifford prefix.
 
 ### Data Flow
 1. RTSP camera → rtsp_to_redis → **Redis** (raw frames, cube)
 2. `video_analyzer`: Redis frames → YOLO → tracking logic
-3. Stop-zone exit: crop → **MinIO** (`stopsign/tracking.py:547-593`); metrics → **PostgreSQL** (`stopsign/database.py:153-169`) — both network calls from cube to clifford
-4. `web_server` queries PostgreSQL, serves images via MinIO public URL
+3. Capture: crop → cube disk, then Bremen MinIO (`StopDetector.capture_car_image`). Stop-zone exit: metrics → **PostgreSQL** on clifford through the `stopsign/pass_spool.py` outbox (`Database.add_vehicle_pass`)
+4. `web_server` queries PostgreSQL and serves images at `/vehicle-image/` from cube's copy, else from Bremen
 
 ## HLS Stream
 
@@ -41,16 +39,7 @@ Camera (WiFi) → RTSP → rtsp_to_redis → Redis → ffmpeg_service → HLS �
 - `ffmpeg_service`: 2s segments, `HLS_LIST_SIZE=450` (~15 min rolling window), libx264 medium CPU encode; `web_server` serves `/stream/stream.m3u8`
 - Player quirk (root-caused Aug 2026): ffmpeg writes `EXT-X-TARGETDURATION:4` (rounds 2s segments up), so hls.js targets `liveSyncDurationCount(5) × 4 = 20s` behind live edge with a `10 × 4 = 40s` correction ceiling. The player deliberately runs ~19s behind.
 
-External access (Jan 2026; tunnel re-measured Aug 2026):
-
-| Path | URL | Latency |
-|------|-----|---------|
-| **Direct** (recommended) | `http://stream.crestwoodstopsign.com:8443/stream/stream.m3u8` | ~70ms |
-| Cloudflare Tunnel | `https://crestwoodstopsign.com/stream/stream.m3u8` | 4-14s (Aug 2026: segment fetches 0.2-0.5s) |
-
-Direct setup: DNS `stream.crestwoodstopsign.com` → home IP (Cloudflare grey cloud, NOT proxied); AT&T router port-forwards 8443 → cube:8002 (TCP). Tunnel relay adds unacceptable video latency.
-Hybrid: main site behind Cloudflare Tunnel (no exposed ports); stream direct (70ms vs 4-14s).
-Used by Sauron's `crestwood-camera` job (AI vision, every 15 min).
+External access: the site and its player use same-origin `/stream/stream.m3u8` through the Cloudflare Tunnel. `stream.crestwoodstopsign.com` is a clifford-caddy route to cube's :8002 over Tailscale; it was tried as the player's source and reverted as slower (`docs/tasks/homepage-performance-experiments.md`, E6). Sauron's `stopsign-camera-health` job (every 30 min) grabs a frame from the tunnel URL.
 
 ## Implementation Details
 - **Capture**: images at the "capture line" crossing (configurable via debug UI); a track the detector only picks up *past* that line - a third of passes, most of them after dark - is photographed at its first usable view instead, so a recorded pass always carries a picture. 40% bbox padding since Aug 2026 (broad archival crop; detection bbox + crop rect recorded in `vehicle_pass_raw.capture` for later tight re-cropping), synchronous local save + async Bremen upload, 1:1 `image_path` mapping
@@ -66,22 +55,19 @@ python3 ~/git/me/scripts/infisical-get.py DB_URL --project-id 9c373776-768f-454b
 # → postgresql://stopsign_app:<password>@clifford.coin-castor.ts.net:5432/stopsign
 PGPASSWORD="<above>" psql -h clifford.coin-castor.ts.net -p 5432 -U stopsign_app -d stopsign
 ```
-- MinIO: `mc` client or web console at endpoint
+- Tapo C120 password: after a camera reset, change it in all five places together: Infisical `ops-infra/prod` (`TAPO_C120_PASSWORD`, `TAPO_C120_RTSP_MAIN`), Infisical `stopsign-ai/prod` (`RTSP_URL`), the `rtsp_to_redis` `.env` on cube, Frigate (its `.env` is rendered from ops-infra by `~/git/me/domains/mytech/cube/frigate/render-env.sh`), and Scrypted's camera settings.
 - Creds are server-side env vars: RTSP at `/home/drose/manual-apps/stopsign_ai/rtsp_to_redis/.env`; main stack at `/home/drose/manual-apps/stopsign/repo/docker/production/.env`
 
 ## Speed Tracking
 
 Pipeline (tracking.py), layers before storage:
-1. **Median of last 6 raw YOLO positions** → kills single-frame bbox outliers
+1. **Median over the last 6 Kalman-smoothed positions** → kills single-frame bbox outliers
 2. **EMA α=0.5** → `raw_speed` (used for stop detection)
 3. **EMA α=0.3** → `speed` (heavier lag, display/parked logic)
 
 `min_speed` stored in DB = **5th percentile of all `raw_speed`** samples while car in stop zone.
 
-### Kalman Limitation
-Kalman smooths `state.location` (display) but speed = `state.track` (raw YOLO positions, tracking.py:134) — filter has no effect on speed; smoothing is the median+EMA pipeline above. Possible fix: append Kalman-smoothed position to `state.track`. Not implemented.
-
-### Thresholds (config/config.yaml)
+### Thresholds (live `/app/config/config.yaml`; `config/config.example.yaml` differs)
 - `stop_speed_threshold: 20` — raw_speed ≤ 20 px/s counts toward `stop_duration`
 - `max_movement_speed: 20` — same threshold for "stationary"
 - `unparked_speed_threshold: 30` — triggers unparked transition
@@ -101,18 +87,11 @@ Keywords (19 exact, 3 audience segments):
 - **Frustrated Neighbor**: cars running stop signs, stop sign violations neighborhood, do cars stop at stop signs, traffic safety residential
 - **Data/Voyeur**: traffic pattern analysis, vehicle counting camera, intersection traffic data, live traffic camera, real time street camera, watch traffic live
 
-```bash
-cd ~/git/google-ads-cli
-uv run ads report summary --period week
-uv run ads keywords list --campaign-id 23374137482
-uv run ads campaigns pause 23374137482
-uv run ads campaigns enable 23374137482
-uv run ads keywords add 193403091587 "new keyword here" --match-type exact
-```
+`google-ads-hub query-campaigns` reads spend and status; it is read-only. No agent tool can pause, enable or edit keywords (`~/git/google-ads-cli` is gone).
 Later gtag.js: follow HDRPop pattern in `~/git/hdr` (GOOGLE_ADS_ID env var + gtag snippet).
 
 ## SEO
-Dec 2025: meta (description, Open Graph, Twitter Cards) + JSON-LD (WebSite, Person, WebApplication, VideoObject, Dataset) in `stopsign/components.py` (`page_head_component`); `/static/robots.txt` → `/robots.txt`; `/static/sitemap.xml` → `/sitemap.xml`; Google Search Console sitemap submitted, 3 pages. Routes in `stopsign/web_server.py` (search `robots.txt`).
+Dec 2025: meta (description, Open Graph, Twitter Cards) in `stopsign/web/templates/base.html`; JSON-LD (WebSite, Person, WebApplication, VideoObject, Dataset) from `build_json_ld` in `stopsign/web/services/seo.py`; `/static/robots.txt` → `/robots.txt`; `/static/sitemap.xml` → `/sitemap.xml`, routes in `stopsign/web/routes/infrastructure.py`; Google Search Console sitemap submitted, 3 pages.
 
 ## Stream Debug Harness (Aug 2026)
 
@@ -123,8 +102,8 @@ Custom tools (shipped in repo, all in `main`):
 | Tool | Where | Purpose |
 |---|---|---|
 | Harness page | `static/debug-harness.html` → `/static/debug-harness.html` | Production-identical hls.js player logging every rendered frame (`requestVideoFrameCallback`), 500ms state (with visibility/focus), hls events, per-segment fetch timing, playlist snapshots, canvas ring (2s cadence), skip detector (>1.5s mediaTime jump), scene-cut detector, `MARK JUMP` button, auto-POST every 60s to `/debug/harness/log`. Exposes `window.__harness.{log,mark,readout}` for live pull. Same origin as the stream (no CORS). |
-| Log endpoint | `stopsign/web/routes/debug_api.py` → `POST /debug/harness/log` | Persists captures to `/app/data/debug-logs/` (storage-dir volume). Unauthenticated (public site) — bounded exposure, JSON only. |
+| Log endpoint | `stopsign/web/routes/debug_api.py` → `POST /debug/harness/log` | Persists captures to `/app/data/debug-logs/` (storage-dir volume). Gated by `require_debug_admin`: 404 unless `STOPSIGN_ENABLE_DEBUG=true`, then a `STOPSIGN_ADMIN_TOKEN` bearer. |
 | Server logger | `scripts/debug_server_logger.py` (in web image via `COPY scripts`) | Every 2s: Redis queue depths, ffmpeg health key (dup/fps), analyzer last-frame age, HLS segment production. Run: `docker exec -d <web_server> python scripts/debug_server_logger.py --seconds 900 --interval 2` (detach survives ssh exit; dies with container restart). |
 | Analyzer | `scripts/debug_harness_analyze.py` (local) | Merges browser + server logs; re-derives skips from rvfc; classifies `pipeline_gap` (server dup>10% / analyzer age>3s) vs `fetch_gap` (segments missing/slow near skip) vs `render_skip`. `--epoch` flags capture-time of mediaTime 0 (OCR a frameSnap); `--export-snaps` dumps snapshots for OCR. |
 
-Capture flow: open `<origin>/static/debug-harness.html` on the same origin you watch (direct `:8443`, tunnel, or Tailscale IP), start the server logger, let it run past what you're investigating, then pull `/app/data/debug-logs/harness_*.json` + `server_*.jsonl` (volume at `/var/lib/docker/volumes/is844go80k088kcgo88s8cs8_storage-dir/_data/debug-logs/`, root-owned — `sudo tar`) and run the analyzer. Known gotchas: browser `keepalive` fetch caps at 64KB (auto-save must not use keepalive); occluded Chrome windows pause video and resume with a ~100s live-edge seek (real-world trigger for the same symptom); `PerformanceResourceTiming.duration` is ms; hls.js 1.6 load stats live under `stats.loading.{start,end}` (legacy `trequest/tload` are dead).
+Capture flow: open `<origin>/static/debug-harness.html` on the same origin you watch (the site, or cube's Tailscale IP), start the server logger, let it run past what you're investigating, then pull `/app/data/debug-logs/harness_*.json` + `server_*.jsonl` (volume at `/var/lib/docker/volumes/is844go80k088kcgo88s8cs8_storage-dir/_data/debug-logs/`, root-owned, so `sudo tar`) and run the analyzer. Known gotchas: browser `keepalive` fetch caps at 64KB (auto-save must not use keepalive); occluded Chrome windows pause video and resume with a ~100s live-edge seek (real-world trigger for the same symptom); `PerformanceResourceTiming.duration` is ms; hls.js 1.6 load stats live under `stats.loading.{start,end}` (legacy `trequest/tload` are dead).
