@@ -2,8 +2,8 @@
 
 ## Deployment Overview
 Production is one four-service Docker Compose release on **cube**, managed by the estate manual-app `stopsign` (manifest `~/git/me/domains/mytech/infrastructure/manual-apps/stopsign/app.json`):
-1. `rtsp_to_redis` - captures the RTSP stream and pushes frames to Redis.
-2. `video_analyzer` - GPU AI detection/tracking.
+1. `rtsp_to_redis` - captures the RTSP stream (`rtsp://frigate:8554/tapo_main` via Frigate's `go2rtc` over `stopsign-net`) and pushes frames to Redis.
+2. `video_analyzer` - CPU ONNX AI detection/tracking (`YOLO_DEVICE=cpu` on EPYC so RTX 3090 GPU 0 idles in P8).
 3. `ffmpeg_service` - HLS segment generation for the web stream.
 4. `web_server` - FastAPI web interface + API.
 All four images build from the same Stop Sign checkout and Compose project. The producer's runtime env remains on cube at `/home/drose/manual-apps/stopsign_ai/rtsp_to_redis/.env`; it is referenced by the release Compose file and is not copied into git. Deploy with an explicit scope, for example `~/git/me/domains/mytech/bin/manual-app deploy stopsign --repo-dir ~/git/stopsign_ai --services video_analyzer` for analyzer/database changes, or `--services web_server` for web-only changes. Use all four service names for a coordinated full release; scoped deploys use `--no-deps` and wait for each selected Compose healthcheck plus `/healthz`.
