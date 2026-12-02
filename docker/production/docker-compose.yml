@@ -68,7 +68,9 @@ services:
       RELEASE_GENERATION: ${RELEASE_GENERATION:-unknown}
       SOURCE_COMMIT: ${SOURCE_COMMIT:-unknown}
       PROJECT_IDENTITY: ${PROJECT_IDENTITY:-is844go80k088kcgo88s8cs8}
-      YOLO_DEVICE: ${YOLO_DEVICE:-cuda}
+      # Run on EPYC 7B13 CPU so RTX 3090 GPU 0 can idle in P8 (~23 W) instead of
+      # staying pinned in P2 (~120 W) 24/7 at 0% utilization.
+      YOLO_DEVICE: ${YOLO_DEVICE:-cpu}
     volumes:
       - config-dir:/app/config
       - storage-dir:/app/data  # Shared volume for local vehicle images
@@ -76,13 +78,6 @@ services:
       - default
       - monitoring
       - stopsign-net
-    deploy:
-      resources:
-        reservations:
-          devices:
-            - driver: nvidia
-              count: 1
-              capabilities: [gpu]
     healthcheck:
       test: ["CMD", "curl", "-f", "--max-time", "5", "http://localhost:${ANALYZER_HEALTH_PORT:-8081}/ready"]
       interval: 30s
