@@ -73,5 +73,7 @@ def _has_valid_session_cookie(request: Request, expected_token: str) -> bool:
 
 
 def is_https_request(request: Request) -> bool:
+    """True when the browser reached us over https, including through the Cloudflare tunnel."""
     forwarded = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
-    return forwarded == "https" or request.url.scheme == "https"
+    cf_visitor = request.headers.get("cf-visitor", "").replace(" ", "").lower()
+    return forwarded == "https" or '"scheme":"https"' in cf_visitor or request.url.scheme == "https"

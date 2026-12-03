@@ -77,11 +77,24 @@ templates.env.globals["public_stream_url"] = PUBLIC_STREAM_URL
 def create_app() -> FastAPI:
     """Create and configure the FastAPI application."""
     debug_enabled = is_debug_enabled()
-    app = FastAPI(
-        docs_url="/docs" if debug_enabled else None,
-        redoc_url="/redoc" if debug_enabled else None,
-        openapi_url="/openapi.json" if debug_enabled else None,
-    )
+    # API docs carry the full route map, so they sit behind the same admin gate as /debug.
+    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+    if debug_enabled:
+        from fastapi.openapi.docs import get_redoc_html
+        from fastapi.openapi.docs import get_swagger_ui_html
+        from fastapi.openapi.utils import get_openapi
+
+        @app.get("/openapi.json", include_in_schema=False, dependencies=[Depends(require_debug_admin)])
+        def _openapi():
+            return get_openapi(title=app.title, version=app.version, routes=app.routes)
+
+        @app.get("/docs", include_in_schema=False, dependencies=[Depends(require_debug_admin)])
+        def _docs():
+            return get_swagger_ui_html(openapi_url="/openapi.json", title="Stop Sign API")
+
+        @app.get("/redoc", include_in_schema=False, dependencies=[Depends(require_debug_admin)])
+        def _redoc():
+            return get_redoc_html(openapi_url="/openapi.json", title="Stop Sign API")
 
     # Static mounts
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")

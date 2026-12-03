@@ -78,10 +78,10 @@ def test_debug_routes_and_docs_require_flag_and_admin_bearer_token(monkeypatch):
     monkeypatch.delenv("STOPSIGN_ADMIN_TOKEN", raising=False)
     app = _make_isolated_app(monkeypatch)
 
-    # Docs become available only when STOPSIGN_ENABLE_DEBUG=true
+    # With debug on, docs exist but fail closed without a token
     for path in ("/docs", "/redoc", "/openapi.json"):
         status, _ = _asgi_request(app, "GET", path)
-        assert status == 200
+        assert status == 403
 
     # Fail closed with 403 if STOPSIGN_ADMIN_TOKEN is unset
     for method, path in (
@@ -103,6 +103,8 @@ def test_debug_routes_and_docs_require_flag_and_admin_bearer_token(monkeypatch):
 
     # Missing or invalid bearer tokens return 401
     for method, path in (
+        ("GET", "/docs"),
+        ("GET", "/openapi.json"),
         ("GET", "/debug-performance"),
         ("GET", "/check-stream"),
         ("GET", "/api/coordinate-info"),
@@ -121,6 +123,9 @@ def test_debug_routes_and_docs_require_flag_and_admin_bearer_token(monkeypatch):
         ("GET", "/debug-performance"),
         ("GET", "/check-stream"),
         ("GET", "/api/coordinate-info"),
+        ("GET", "/docs"),
+        ("GET", "/redoc"),
+        ("GET", "/openapi.json"),
     ):
         status_ok, _ = _asgi_request(app, method, path, headers=valid_headers)
         assert status_ok == 200
