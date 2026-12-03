@@ -11,6 +11,7 @@ interface that tracking.py:328-340 consumes:
 from __future__ import annotations
 
 import logging
+import os
 from dataclasses import dataclass
 from typing import List
 from typing import Optional
@@ -95,31 +96,42 @@ _PAD_VALUE = 114
 
 def _letterbox(
     frame: np.ndarray,
-    target_size: int = _INPUT_SIZE,
+    target_size: int | tuple[int, int] = _INPUT_SIZE,
 ) -> tuple[np.ndarray, float, tuple[int, int]]:
-    """Resize *frame* preserving aspect ratio and pad to square.
+    """Resize *frame* preserving aspect ratio and pad to the model input.
 
+    *target_size* is a square side or an (height, width) pair.
     Returns (padded_image, scale, (pad_x, pad_y)).
     """
+    target_h, target_w = (target_size, target_size) if isinstance(target_size, int) else target_size
     h, w = frame.shape[:2]
-    scale = target_size / max(h, w)
+    scale = min(target_h / h, target_w / w)
     new_w, new_h = int(w * scale), int(h * scale)
     resized = cv2.resize(frame, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
 
-    pad_x = (target_size - new_w) // 2
-    pad_y = (target_size - new_h) // 2
-    padded = np.full((target_size, target_size, 3), _PAD_VALUE, dtype=np.uint8)
+    pad_x = (target_w - new_w) // 2
+    pad_y = (target_h - new_h) // 2
+    padded = np.full((target_h, target_w, 3), _PAD_VALUE, dtype=np.uint8)
     padded[pad_y : pad_y + new_h, pad_x : pad_x + new_w] = resized
     return padded, scale, (pad_x, pad_y)
 
 
-def _preprocess(frame: np.ndarray) -> tuple[np.ndarray, float, tuple[int, int]]:
+def _preprocess(
+    frame: np.ndarray,
+    target_size: int | tuple[int, int] = _INPUT_SIZE,
+) -> tuple[np.ndarray, float, tuple[int, int]]:
     """Letterbox + BGR→RGB + normalise + HWC→CHW + batch dim."""
-    padded, scale, (pad_x, pad_y) = _letterbox(frame)
+    padded, scale, (pad_x, pad_y) = _letterbox(frame, target_size)
     blob = padded[:, :, ::-1].astype(np.float32) / 255.0  # BGR→RGB, [0,1]
     blob = blob.transpose(2, 0, 1)  # HWC→CHW
-    blob = np.expand_dims(blob, 0)  # add batch
+    blob = np.ascontiguousarray(np.expand_dims(blob, 0))  # add batch
     return blob, scale, (pad_x, pad_y)
+
+
+def _cpu_threads() -> int:
+    """Threads for ONNX Runtime on CPU. Unset, ORT starts one per visible core
+    (128 on cube) and they spend more time contending than computing."""
+    return max(1, int(os.getenv("YOLO_CPU_THREADS", "4")))
 
 
 class OnnxYoloDetector:
@@ -138,8 +150,23 @@ class OnnxYoloDetector:
         else:
             providers = ["CPUExecutionProvider"]
 
-        self.session = ort.InferenceSession(model_path, providers=providers)
-        self.input_name = self.session.get_inputs()[0].name
+        options = ort.SessionOptions()
+        if not device.startswith("cuda"):
+            options.intra_op_num_threads = _cpu_threads()
+            options.inter_op_num_threads = 1
+            options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+        options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+
+        self.session = ort.InferenceSession(model_path, options, providers=providers)
+        model_input = self.session.get_inputs()[0]
+        self.input_name = model_input.name
+        # Static exports carry their size (e.g. 320x640); a dynamic one falls back to 640 square.
+        in_h, in_w = model_input.shape[2], model_input.shape[3]
+        self.input_hw: tuple[int, int] = (
+            (int(in_h), int(in_w)) if isinstance(in_h, int) and isinstance(in_w, int) else (_INPUT_SIZE, _INPUT_SIZE)
+        )
+        # Region of the frame the model sees, (x1, y1, x2, y2) in frame pixels. None = whole frame.
+        self.roi: Optional[tuple[int, int, int, int]] = None
         self.conf_thresh = conf_thresh
         self.nms_iou_thresh = nms_iou_thresh
 
@@ -152,11 +179,24 @@ class OnnxYoloDetector:
         )
 
         logger.info(
-            "OnnxYoloDetector ready — providers: %s, conf=%.2f, nms_iou=%.2f",
+            "OnnxYoloDetector ready — providers: %s, input=%s, threads=%s, conf=%.2f, nms_iou=%.2f",
             self.session.get_providers(),
+            self.input_hw,
+            options.intra_op_num_threads or "ort-default",
             conf_thresh,
             nms_iou_thresh,
         )
+
+    def set_roi(self, roi: Optional[tuple[int, int, int, int]]) -> None:
+        """Run the model on this region only; boxes still come back in full-frame pixels."""
+        if roi is not None:
+            x1, y1, x2, y2 = (int(v) for v in roi)
+            if x2 <= x1 or y2 <= y1:
+                raise ValueError(f"empty detection ROI {roi}")
+            roi = (x1, y1, x2, y2)
+        if roi != self.roi:
+            logger.info("Detection ROI set to %s", roi)
+        self.roi = roi
 
     # ------------------------------------------------------------------
     # Post-processing
@@ -172,9 +212,13 @@ class OnnxYoloDetector:
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Parse raw ONNX output → (xyxy, confidences, class_ids) in original coords.
 
-        *output* shape is (1, 84, 8400). Returns arrays suitable for sv.Detections.
+        *output* is (1, 84, N) for a classic head, or (1, K, 6) [x1 y1 x2 y2 score cls]
+        for an end-to-end (NMS-free) export. Returns arrays suitable for sv.Detections.
         """
-        # (1, 84, 8400) → (8400, 84)
+        if output.ndim == 3 and output.shape[2] == 6:
+            return self._postprocess_end2end(output[0], scale, padding, orig_shape, class_filter)
+
+        # (1, 84, N) → (N, 84)
         pred = output[0].T
 
         # Split box coords and class scores
@@ -229,26 +273,60 @@ class OnnxYoloDetector:
         confidences = confidences[indices]
         class_ids = class_ids[indices]
 
-        # Rescale to original frame coords
+        xyxy = np.stack([x1, y1, x2, y2], axis=1)
+        return (
+            self._to_frame(xyxy, scale, padding, orig_shape),
+            confidences.astype(np.float32),
+            class_ids.astype(np.int32),
+        )
+
+    def _postprocess_end2end(self, det, scale, padding, orig_shape, class_filter):
+        keep = det[:, 4] >= self.conf_thresh
+        if class_filter is not None:
+            keep &= np.isin(det[:, 5].astype(np.int32), np.asarray(list(class_filter), dtype=np.int32))
+        det = det[keep]
+        return (
+            self._to_frame(det[:, :4], scale, padding, orig_shape),
+            det[:, 4].astype(np.float32),
+            det[:, 5].astype(np.int32),
+        )
+
+    @staticmethod
+    def _to_frame(xyxy, scale, padding, orig_shape) -> np.ndarray:
+        """Letterboxed model pixels → pixels of the image that was letterboxed, clipped to it."""
         pad_x, pad_y = padding
-        x1 = (x1 - pad_x) / scale
-        y1 = (y1 - pad_y) / scale
-        x2 = (x2 - pad_x) / scale
-        y2 = (y2 - pad_y) / scale
-
-        # Clip to frame
+        out = np.asarray(xyxy, dtype=np.float32).reshape(-1, 4).copy()
+        out[:, [0, 2]] = (out[:, [0, 2]] - pad_x) / scale
+        out[:, [1, 3]] = (out[:, [1, 3]] - pad_y) / scale
         orig_h, orig_w = orig_shape
-        x1 = np.clip(x1, 0, orig_w)
-        y1 = np.clip(y1, 0, orig_h)
-        x2 = np.clip(x2, 0, orig_w)
-        y2 = np.clip(y2, 0, orig_h)
-
-        xyxy = np.stack([x1, y1, x2, y2], axis=1).astype(np.float32)
-        return xyxy, confidences.astype(np.float32), class_ids.astype(np.int32)
+        out[:, [0, 2]] = np.clip(out[:, [0, 2]], 0, orig_w)
+        out[:, [1, 3]] = np.clip(out[:, [1, 3]], 0, orig_h)
+        return out
 
     # ------------------------------------------------------------------
     # Public API
     # ------------------------------------------------------------------
+
+    def detect(
+        self,
+        frame: np.ndarray,
+        class_filter: Optional[Sequence[int]] = None,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Inference + NMS on *frame* (or its ROI). Boxes are in full-frame pixels."""
+        ox = oy = 0
+        image = frame
+        if self.roi is not None:
+            fh, fw = frame.shape[:2]
+            x1, y1, x2, y2 = self.roi
+            ox, oy = max(0, min(x1, fw)), max(0, min(y1, fh))
+            image = frame[oy : max(oy + 1, min(y2, fh)), ox : max(ox + 1, min(x2, fw))]
+        blob, scale, padding = _preprocess(image, self.input_hw)
+        raw_output = self.session.run(None, {self.input_name: blob})[0]
+        xyxy, confidences, class_ids = self._postprocess(raw_output, scale, padding, image.shape[:2], class_filter)
+        if len(xyxy) and (ox or oy):
+            xyxy[:, [0, 2]] += ox
+            xyxy[:, [1, 3]] += oy
+        return xyxy, confidences, class_ids
 
     def detect_and_track(
         self,
@@ -259,15 +337,7 @@ class OnnxYoloDetector:
 
         Returns a list of DetectionBox objects compatible with tracking.py.
         """
-        orig_h, orig_w = frame.shape[:2]
-        blob, scale, padding = _preprocess(frame)
-
-        # Inference
-        outputs = self.session.run(None, {self.input_name: blob})
-        raw_output = outputs[0]  # (1, 84, 8400)
-
-        # Post-process
-        xyxy, confidences, class_ids = self._postprocess(raw_output, scale, padding, (orig_h, orig_w), class_filter)
+        xyxy, confidences, class_ids = self.detect(frame, class_filter)
 
         if len(xyxy) == 0:
             return []

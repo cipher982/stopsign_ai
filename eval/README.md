@@ -17,6 +17,7 @@ venv in `stopsign_src/` for the replay. Copy the live `/app/config/config.yaml` 
 | 5 | `bench_cpu.py`, `bench_all.sh` | ONNX Runtime ms a frame end to end, 4 pinned threads; `--default-ort` reproduces production |
 | 6 | `select_clips.py` | Clips around Frigate car events that cross the stop zone, plus empty-street clips |
 | 7 | `level2_detect.py` | Decode clips at 15 fps once, run several detectors per frame |
+| 7b | `level2_prod.py` (run in `stopsign_src`) | The production detector code itself (0.75 scale, ROI from the zone config, ORT thread cap) on the same clips; the pre-deploy check for a model swap |
 | 8 | `level2_replay.py` (run in `stopsign_src`) | Production ByteTrack + CarTracker + StopDetector with storage stubbed |
 | 9 | `score_level2.py`, `report_data.py` | Pass recall and verdict agreement vs gold; CSVs for the report |
 

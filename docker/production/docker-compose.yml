@@ -48,8 +48,8 @@ services:
       network: host
       dockerfile: docker/production/Dockerfile.processor
       args:
-        YOLO_MODEL_NAME: ${YOLO_MODEL_NAME:-yolo11l.onnx}
-        YOLO_MODEL_RELEASE: ${YOLO_MODEL_RELEASE:-v0.3.0-onnx}
+        YOLO_MODEL_NAME: ${YOLO_MODEL_NAME:-yolo26s-320x640.onnx}
+        YOLO_MODEL_RELEASE: ${YOLO_MODEL_RELEASE:-v0.4.0-onnx}
     dns:
       - 100.100.100.100  # Tailscale MagicDNS for .ts.net names
       - 1.1.1.1          # Cloudflare fallback for public names (MinIO sslip.io, etc)
@@ -71,6 +71,11 @@ services:
       # Run on EPYC 7B13 CPU so RTX 3090 GPU 0 can idle in P8 (~23 W) instead of
       # staying pinned in P2 (~120 W) 24/7 at 0% utilization.
       YOLO_DEVICE: ${YOLO_DEVICE:-cpu}
+      # ONNX Runtime threads. Unset, it starts one per visible core (128) and they contend.
+      YOLO_CPU_THREADS: ${YOLO_CPU_THREADS:-4}
+      # Detect only around the stop zone and lines (padded by YOLO_ROI_PAD_PX raw px); off = whole frame.
+      YOLO_ROI: ${YOLO_ROI:-on}
+      YOLO_ROI_PAD_PX: ${YOLO_ROI_PAD_PX:-300}
     volumes:
       - config-dir:/app/config
       - storage-dir:/app/data  # Shared volume for local vehicle images

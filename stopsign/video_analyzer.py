@@ -303,7 +303,7 @@ class VideoAnalyzer(VideoAnalyzerStatusMixin):
         self.frames_discarded = Counter("frames_discarded_total", "Frames skipped because they could not be decoded")
         self.yolo_stale_frames = Counter(
             "yolo_stale_frames_total",
-            "Frames whose YOLO inference was skipped because capture lag exceeded the budget",
+            "Frames whose YOLO inference was skipped because a newer frame was already waiting",
         )
         self.current_memory_usage = Gauge("current_memory_usage_bytes", "Current memory usage of the process")
         self.current_cpu_usage = Gauge("current_cpu_usage_percent", "Current CPU usage percentage of the process")
@@ -828,25 +828,25 @@ class VideoAnalyzer(VideoAnalyzerStatusMixin):
         self.avg_brightness.set(float(avg_brightness))
         self.contrast.set(float(contrast))
 
-        # Decoupled YOLO: forwarding and inference are separate progress signals.
-        # A strict one-frame freshness gate can self-starve the analyzer: when
-        # forwarding runs below camera rate every frame is >100ms old, so YOLO is
-        # skipped forever and last_inference_at never advances.  Keep the fast
-        # path, but force an inference at a bounded wall-clock interval so the
-        # health contract observes successful model work even while catching up.
-        frame_budget_sec = 1.0 / self.frame_rate
+        # Detect on the newest frame. If a newer frame is already waiting, this
+        # one goes down the fast path so the queue drains instead of growing.
+        # Frame age is not the test: capture -> Redis alone takes ~130ms on cube,
+        # past one frame budget, so an age gate skipped nearly every frame and
+        # fell back to the forced interval below (one inference per 5s).
+        # The forced inference keeps the health contract alive if frames never
+        # stop queueing.
         frame_age_sec = time.time() - float(capture_ts)
-        yolo_lag_skip = frame_age_sec > (1.5 * frame_budget_sec)
+        pending = self._pending_frame_count()
+        yolo_lag_skip = bool(pending)
         inference_due = (
             self.last_inference_at is None or time.time() - self.last_inference_at >= ANALYZER_INFERENCE_INTERVAL_SEC
         )
         if yolo_lag_skip and not inference_due:
             self.yolo_stale_frames.inc()
             logger.debug(
-                "YOLO skipped: frame %.0fms stale (budget %.0fms; next inference due in %.1fs)",
+                "YOLO skipped: %s newer frame(s) waiting, this one %.0fms old",
+                pending,
                 frame_age_sec * 1000,
-                frame_budget_sec * 1000,
-                max(0.0, ANALYZER_INFERENCE_INTERVAL_SEC - (time.time() - (self.last_inference_at or 0))),
             )
         should_run_yolo = (ts_for_logic - self.last_yolo_ts) >= self.min_yolo_interval and (
             not yolo_lag_skip or inference_due
@@ -1007,6 +1007,53 @@ class VideoAnalyzer(VideoAnalyzerStatusMixin):
         logger.info(f"Detected raw video dimensions: {self.raw_width}x{self.raw_height}")
         self._update_coordinate_system()
         self.stop_detector.set_video_analyzer(self)
+        self._update_detection_roi()
+
+    def detection_roi(self) -> Optional[tuple[int, int, int, int]]:
+        """The part of the processed frame the detector sees: the stop zone, pre-stop
+        line and capture line, padded by YOLO_ROI_PAD_PX raw pixels on every side.
+
+        The lines mark where wheels cross, so the pad must hold a whole vehicle above
+        and beside them. At 300px the tallest vehicle seen near the lines in 4,000 eval
+        frames fits with 60px to spare, and the pass replay kept 94/96 passes (450px: 93/96,
+        since a bigger crop shrinks each car more on the way into the model).
+        None means the whole frame: YOLO_ROI=off, or no geometry configured yet.
+        """
+        if os.getenv("YOLO_ROI", "on").lower() in {"off", "0", "false", "no"}:
+            return None
+        if self.raw_width is None or self.raw_height is None:
+            return None
+        points = [
+            p
+            for p in [
+                *(self.config.stop_zone or []),
+                *(self.config.pre_stop_line or []),
+                *(self.config.capture_line or []),
+            ]
+            if p is not None and p[0] is not None and p[1] is not None
+        ]
+        if not points:
+            return None
+        pad = float(os.getenv("YOLO_ROI_PAD_PX", "300"))
+        xs = [float(p[0]) for p in points]
+        ys = [float(p[1]) for p in points]
+        x1 = max(0.0, min(xs) - pad)
+        y1 = max(0.0, min(ys) - pad)
+        x2 = min(float(self.raw_width), max(xs) + pad)
+        y2 = min(float(self.raw_height), max(ys) + pad)
+        px1, py1 = self.raw_to_processing_coordinates(x1, y1)
+        px2, py2 = self.raw_to_processing_coordinates(x2, y2)
+        return (max(0, int(px1)), max(0, int(py1)), int(round(px2)), int(round(py2)))
+
+    def _update_detection_roi(self) -> None:
+        set_roi = getattr(getattr(self, "model", None), "set_roi", None)
+        if set_roi is None:
+            return
+        try:
+            set_roi(self.detection_roi())
+        except Exception:
+            logger.exception("Could not set detection ROI; detecting on the whole frame")
+            set_roi(None)
 
     def raw_to_processing_coordinates(self, raw_x: float, raw_y: float) -> tuple[float, float]:
         """Convert raw frame coordinates to processing coordinates for stop detection."""
@@ -1042,6 +1089,7 @@ class VideoAnalyzer(VideoAnalyzerStatusMixin):
         # Recreate stop zone if dimensions are available
         if self.raw_width is not None and self.raw_height is not None:
             self.stop_detector.set_video_analyzer(self)
+            self._update_detection_roi()
 
     def crop_scale_frame(self, frame: np.ndarray) -> np.ndarray:
         height, width = frame.shape[:2]

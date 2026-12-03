@@ -168,3 +168,46 @@ class TestFrameEnvelopeHandling:
         assert decoded.metadata["height"] == 20
         assert decoded.metadata["ts"] == pytest.approx(123.45)
         assert decoded.payload == frame.tobytes()
+
+
+class TestDetectionRoi:
+    """The detector's crop follows the zone config, in processing pixels."""
+
+    def _analyzer(self, scale=0.75):
+        from types import SimpleNamespace
+
+        from stopsign.video_analyzer import VideoAnalyzer
+
+        analyzer = VideoAnalyzer.__new__(VideoAnalyzer)
+        analyzer.raw_width, analyzer.raw_height = 2560, 1440
+        analyzer.config = SimpleNamespace(
+            crop_top=0.0,
+            crop_side=0.0,
+            scale=scale,
+            stop_zone=[(1500, 990), (1617, 990), (1225, 1172), (1146, 1161)],
+            pre_stop_line=[(2218, 935), (2244, 1167)],
+            capture_line=[(1931, 967), (1888, 1185)],
+        )
+        analyzer.model = MagicMock()
+        return analyzer
+
+    def test_roi_pads_geometry_and_clips_to_frame(self, monkeypatch):
+        monkeypatch.delenv("YOLO_ROI", raising=False)
+        monkeypatch.setenv("YOLO_ROI_PAD_PX", "450")
+        roi = self._analyzer().detection_roi()
+        # raw (696, 485, 2560, 1440) scaled by 0.75
+        assert roi == (522, 363, 1920, 1080)
+
+    def test_roi_off_means_whole_frame(self, monkeypatch):
+        monkeypatch.setenv("YOLO_ROI", "off")
+        assert self._analyzer().detection_roi() is None
+
+    def test_config_reload_moves_the_roi(self, monkeypatch):
+        monkeypatch.delenv("YOLO_ROI", raising=False)
+        monkeypatch.setenv("YOLO_ROI_PAD_PX", "0")
+        analyzer = self._analyzer(scale=1.0)
+        analyzer._update_detection_roi()
+        analyzer.model.set_roi.assert_called_with((1146, 935, 2244, 1185))
+        analyzer.config.stop_zone = [(100, 100), (200, 100), (200, 200), (100, 200)]
+        analyzer._update_detection_roi()
+        analyzer.model.set_roi.assert_called_with((100, 100, 2244, 1185))
