@@ -96,10 +96,13 @@ def test_debug_routes_and_docs_require_flag_and_admin_bearer_token(monkeypatch):
 
     monkeypatch.setenv("STOPSIGN_ADMIN_TOKEN", "top-secret-token")
 
+    # Browser pages without a session go to the sign-in form
+    for path in ("/debug", "/debug-perf"):
+        status_no_auth, _ = _asgi_request(app, "GET", path)
+        assert status_no_auth == 303
+
     # Missing or invalid bearer tokens return 401
     for method, path in (
-        ("GET", "/debug"),
-        ("GET", "/debug-perf"),
         ("GET", "/debug-performance"),
         ("GET", "/check-stream"),
         ("GET", "/api/coordinate-info"),
@@ -168,3 +171,83 @@ def test_production_compose_security_opt_and_bind_host():
 
     web_ports = compose["services"]["web_server"]["ports"]
     assert "${WEB_SERVER_BIND_HOST:-0.0.0.0}:${WEB_SERVER_PORT}:8000" in web_ports
+
+
+def _asgi_full(app, method, path, headers=None, body=b"", query=b""):
+    raw_headers = [(k.lower().encode("latin-1"), v.encode("latin-1")) for k, v in (headers or {}).items()]
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": method,
+        "scheme": "http",
+        "path": path,
+        "raw_path": path.encode("ascii"),
+        "query_string": query,
+        "headers": raw_headers,
+        "client": ("127.0.0.1", 12345),
+        "server": ("testserver", 80),
+    }
+    sent: list[dict] = []
+
+    async def receive():
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    async def send(message):
+        sent.append(message)
+
+    asyncio.run(app(scope, receive, send))
+    start = next(m for m in sent if m["type"] == "http.response.start")
+    resp_headers = [(k.decode(), v.decode()) for k, v in start["headers"]]
+    return start["status"], resp_headers
+
+
+def test_debug_browser_sign_in_sets_session_cookie(monkeypatch):
+    monkeypatch.setenv("STOPSIGN_ENABLE_DEBUG", "true")
+    monkeypatch.setenv("STOPSIGN_ADMIN_TOKEN", "top-secret-token")
+    app = _make_isolated_app(monkeypatch)
+    form = {"Content-Type": "application/x-www-form-urlencoded"}
+
+    status, _ = _asgi_full(app, "GET", "/debug/login")
+    assert status == 200
+
+    status, _ = _asgi_full(app, "POST", "/debug/login", form, b"token=wrong&next=/debug")
+    assert status == 401
+
+    # An off-site next is ignored
+    status, headers = _asgi_full(
+        app,
+        "POST",
+        "/debug/login",
+        {**form, "X-Forwarded-Proto": "https"},
+        b"token=top-secret-token&next=//evil.example",
+    )
+    assert status == 303
+    assert dict(headers)["location"] == "/debug"
+    cookie = next(v for k, v in headers if k == "set-cookie")
+    assert "HttpOnly" in cookie and "Secure" in cookie and "SameSite=strict" in cookie
+    assert "top-secret-token" not in cookie
+    session = cookie.split(";", 1)[0]
+
+    # The cookie opens the page and the zone APIs the page script calls
+    for method, path in (("GET", "/debug"), ("GET", "/debug-perf"), ("GET", "/api/coordinate-info")):
+        status, _ = _asgi_full(app, method, path, {"Cookie": session})
+        assert status == 200, path
+
+    # A forged or stale cookie does not
+    status, _ = _asgi_full(app, "GET", "/api/coordinate-info", {"Cookie": "stopsign_debug_session=forged"})
+    assert status == 401
+
+    # Rotating the token invalidates issued cookies
+    monkeypatch.setenv("STOPSIGN_ADMIN_TOKEN", "rotated-token")
+    status, _ = _asgi_full(app, "GET", "/api/coordinate-info", {"Cookie": session})
+    assert status == 401
+
+
+def test_debug_sign_in_hidden_when_debug_disabled(monkeypatch):
+    monkeypatch.delenv("STOPSIGN_ENABLE_DEBUG", raising=False)
+    monkeypatch.setenv("STOPSIGN_ADMIN_TOKEN", "top-secret-token")
+    app = _make_isolated_app(monkeypatch)
+    for method in ("GET", "POST"):
+        status, _ = _asgi_full(app, method, "/debug/login")
+        assert status == 404
