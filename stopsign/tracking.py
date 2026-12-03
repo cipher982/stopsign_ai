@@ -84,6 +84,9 @@ class CarState:
     location: Point = field(default_factory=lambda: (0.0, 0.0))
     bbox: Tuple[float, float, float, float] = field(default_factory=lambda: (0.0, 0.0, 0.0, 0.0))
     raw_speed: float = 0.0
+    # False until the track has RAW_SPEED_HISTORY_POINTS points. Until then raw_speed is
+    # a placeholder 0.0, not a measurement, and must not count as the car being stopped.
+    raw_speed_ready: bool = False
     speed: float = 0.0
     prev_speed: float = 0.0
     velocity: Tuple[float, float] = field(default_factory=lambda: (0.0, 0.0))
@@ -141,7 +144,7 @@ class Car:
                 float(y1),
                 float(x2),
                 float(y2),
-                float(self.state.raw_speed),
+                float(self.state.raw_speed) if self.state.raw_speed_ready else None,
                 float(self.state.speed),
             ]
         )
@@ -211,13 +214,19 @@ class Car:
                     else:
                         raw_speed = float(np.median(np.linalg.norm(raw_velocities, axis=1)))
 
-                    # Apply light smoothing to raw speed
+                    # Apply light smoothing to raw speed. The first measurement starts the
+                    # filter: blending it with the 0.0 placeholder would halve it.
                     raw_alpha = 0.5
-                    self.state.raw_speed = raw_alpha * raw_speed + (1 - raw_alpha) * self.state.raw_speed
+                    if self.state.raw_speed_ready:
+                        self.state.raw_speed = raw_alpha * raw_speed + (1 - raw_alpha) * self.state.raw_speed
+                    else:
+                        self.state.raw_speed = raw_speed
+                        self.state.raw_speed_ready = True
         else:
             self.state.velocity = (0.0, 0.0)
             self.state.speed = 0.0
             self.state.raw_speed = 0.0
+            self.state.raw_speed_ready = False
 
         # Apply low-pass filter to smoothed speed
         alpha = 0.3
@@ -793,7 +802,27 @@ class StopDetector:
         if score.min_speed is not None:
             car.state.zone.min_speed = score.min_speed
 
+    def _track_quality(self, car: Car) -> float:
+        """Share of detector runs during the zone interval that found this car.
+
+        Counted against the runs the detector actually made, not a nominal 15 fps:
+        the analyzer detects on the newest frame, so its rate follows host load, and
+        a fixed denominator would turn a busy host into lost Full Stops.
+        """
+        entry, exit_ = car.state.zone.entry_time, car.state.zone.exit_time
+        hits = sum(1 for sample in car.state.samples if entry <= sample[0] <= exit_)
+        runs = None
+        analyzer = self._video_analyzer
+        counter = getattr(analyzer, "detections_between", None)
+        if callable(counter) and exit_ >= entry > 0:
+            runs = counter(entry, exit_)
+        if not runs:
+            runs = max(car.state.zone.time_in_zone * 15.0, 1.0)
+        return float(min(1.0, hits / runs))
+
     def _update_stop_duration(self, car: Car, timestamp: float, prev_timestamp: float) -> None:
+        if not car.state.raw_speed_ready:
+            return  # speed unknown yet: neither stopped nor moving
         if car.state.raw_speed <= self.stop_speed_threshold:
             if car.state.zone.stop_position == (0.0, 0.0):
                 car.state.zone.stop_position = car.state.location
@@ -965,9 +994,7 @@ class StopDetector:
                     slope = float(np.polyfit(t, samples, 1)[0])
                     # Normalise slope by entry speed so it's scale-independent
                     decel_score = slope / entry_speed if entry_speed and entry_speed > 0 else 0.0
-                    # Detection hit-rate: actual samples vs expected at 15 fps
-                    expected = max(car.state.zone.time_in_zone * 15.0, 1.0)
-                    track_quality = float(min(1.0, len(samples) / expected))
+                    track_quality = self._track_quality(car)
                 stream_queue_depth_exit, stream_lag_est_sec = self._estimate_stream_lag_at_exit()
                 raw_payload = None
                 sample_count = 0
@@ -1047,7 +1074,8 @@ class StopDetector:
                 self._reset_car_state(car)
                 return
             self._update_stop_duration(car, timestamp, prev_timestamp)
-            car.state.zone.speed_samples.append(car.state.raw_speed)
+            if car.state.raw_speed_ready:
+                car.state.zone.speed_samples.append(car.state.raw_speed)
 
     def _reset_car_state(self, car: Car) -> None:
         car.state.zone = ZoneState()

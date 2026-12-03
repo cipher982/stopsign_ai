@@ -38,7 +38,7 @@ class _Sample:
     y1: float
     x2: float
     y2: float
-    raw_speed: float
+    raw_speed: float | None  # None while the tracker's speed estimate was still warming up
 
 
 def _polygon_intersects(poly1: np.ndarray, poly2: np.ndarray) -> bool:
@@ -87,7 +87,7 @@ def _parse_samples(samples: Iterable[Sequence[float]], sample_schema: Sequence[s
                     y1=float(row[idx["y1"]]),
                     x2=float(row[idx["x2"]]),
                     y2=float(row[idx["y2"]]),
-                    raw_speed=float(row[idx["raw_speed"]]),
+                    raw_speed=None if row[idx["raw_speed"]] is None else float(row[idx["raw_speed"]]),
                 )
             )
         except (IndexError, TypeError, ValueError):
@@ -188,12 +188,13 @@ def score_samples(
             zone_sample_count=len(zone_samples),
         )
 
-    speeds = [sample.raw_speed for sample in zone_samples]
+    # Unknown speeds (track warm-up) are neither stopped nor moving.
+    speeds = [sample.raw_speed for sample in zone_samples if sample.raw_speed is not None]
     min_speed = _percentile(speeds, 5)
     stop_duration = 0.0
     prev_t: float | None = None
     for sample in zone_samples:
-        if prev_t is not None and sample.raw_speed <= stop_speed_threshold:
+        if prev_t is not None and sample.raw_speed is not None and sample.raw_speed <= stop_speed_threshold:
             stop_duration += max(0.0, sample.t - prev_t)
         prev_t = sample.t
 

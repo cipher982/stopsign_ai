@@ -4,6 +4,7 @@ import os
 import queue
 import threading
 import time
+from collections import deque
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler
 from http.server import HTTPServer
@@ -300,9 +301,15 @@ class VideoAnalyzer(VideoAnalyzerStatusMixin):
         # Error and performance metrics
         self.exception_counter = Counter("exceptions_total", "Total number of exceptions", ["type", "method"])
         self.frames_discarded = Counter("frames_discarded_total", "Frames skipped because they could not be decoded")
-        self.yolo_stale_frames = Counter(
-            "yolo_stale_frames_total",
-            "Frames replaced by a newer one before the detector got to them",
+        # yolo_stale_frames_total (frames skipped because the analyzer was behind) is
+        # retired: with the detection worker, skipping frames is normal operation.
+        self.detector_frames_superseded = Counter(
+            "detector_frames_superseded_total",
+            "Frames replaced by a newer one before the detection worker got to them (normal under load)",
+        )
+        self.detector_frames_detected = Counter(
+            "detector_frames_detected_total",
+            "Frames the detection worker ran detection, tracking and stop logic on",
         )
         self.current_memory_usage = Gauge("current_memory_usage_bytes", "Current memory usage of the process")
         self.current_cpu_usage = Gauge("current_cpu_usage_percent", "Current CPU usage percentage of the process")
@@ -797,12 +804,21 @@ class VideoAnalyzer(VideoAnalyzerStatusMixin):
             )
             while True:
                 time.sleep(5)
-                lag = time.time() - self.last_processed_time
+                now = time.time()
+                lag = now - self.last_processed_time
                 if lag > ANALYZER_STALL_SEC:
                     if self._stall_should_exit(lag):
                         os._exit(1)
                     # Starvation: carry on waiting rather than churning the process.
                     self.last_processed_time = time.time()
+                # Frames flowing but the detection worker silent: it is wedged
+                # (stuck in the runtime, or its thread died). Restart the process.
+                detector_lag = now - (self.last_inference_at or getattr(self, "start_time", now))
+                if lag < ANALYZER_STALL_SEC and detector_lag > ANALYZER_STALL_SEC:
+                    logger.error(
+                        "Detection worker silent for %.0fs while frames flow; exiting for restart", detector_lag
+                    )
+                    os._exit(1)
 
         thread = threading.Thread(target=watchdog_loop, daemon=True)
         thread.start()
@@ -830,7 +846,7 @@ class VideoAnalyzer(VideoAnalyzerStatusMixin):
         # The stream loop never waits for the detector. It hands each frame to the
         # detection worker, which always takes the newest one and runs back to back;
         # a frame replaced before the worker got to it is counted in
-        # yolo_stale_frames. With detection inline, drawing and publishing the
+        # detector_frames_superseded. With detection inline, drawing and publishing the
         # stream (~60ms a frame on cube) left no room, so the detector ran on about
         # 1 frame in 10 and tracks broke between sightings.
         with self.state_lock:
@@ -845,8 +861,7 @@ class VideoAnalyzer(VideoAnalyzerStatusMixin):
             self.check_debug_mode()
 
         # Check config updates every frame for near-instant reload
-        with self.state_lock:
-            self.check_config_updates()
+        self.check_config_updates()
 
         # Visualization
         visualization_start = time.time()
@@ -921,9 +936,22 @@ class VideoAnalyzer(VideoAnalyzerStatusMixin):
         item = (frame.copy(), ts_for_logic, capture_ts, dict(source_metadata))
         with self._detect_cv:
             if self._detect_slot is not None:
-                self.yolo_stale_frames.inc()
+                self.detector_frames_superseded.inc()
             self._detect_slot = item
             self._detect_cv.notify()
+
+    @property
+    def _detection_times(self) -> "deque[float]":
+        """Capture timestamps of recent detector runs (about the last 10 minutes at 15 fps)."""
+        times = self.__dict__.get("_detection_times_buf")
+        if times is None:
+            times = self.__dict__.setdefault("_detection_times_buf", deque(maxlen=9000))
+        return times
+
+    def detections_between(self, start_ts: float, end_ts: float) -> int:
+        """How many detector runs fell in [start_ts, end_ts] (capture time). Used for track quality."""
+        with self.state_lock:
+            return sum(1 for t in self._detection_times if start_ts <= t <= end_ts)
 
     def _detection_loop(self) -> None:
         while True:
@@ -966,8 +994,10 @@ class VideoAnalyzer(VideoAnalyzerStatusMixin):
         object_detection_time = time.time() - object_detection_start
         self.object_detection_time.observe(object_detection_time)
         self.object_detection_fps_count += 1
+        self.detector_frames_detected.inc()
 
         with self.state_lock:
+            self._detection_times.append(ts_for_logic)
             self._track_and_judge(boxes, ts_for_logic, processed_frame)
 
     def _track_and_judge(self, boxes: List, ts_for_logic: float, processed_frame: np.ndarray) -> None:
@@ -1112,6 +1142,10 @@ class VideoAnalyzer(VideoAnalyzerStatusMixin):
 
     def on_config_updated(self):
         """Called when config is updated to clear caches."""
+        with self.state_lock:
+            self._reload_config()
+
+    def _reload_config(self):
         # Reload config
         self.config.load_config()
         # Log the new version and stop zone coordinates

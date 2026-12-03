@@ -315,9 +315,10 @@ class OnnxYoloDetector:
         """Inference + NMS on *frame* (or its ROI). Boxes are in full-frame pixels."""
         ox = oy = 0
         image = frame
-        if self.roi is not None:
+        roi = self.roi  # read once: a config reload may replace it mid-call
+        if roi is not None:
             fh, fw = frame.shape[:2]
-            x1, y1, x2, y2 = self.roi
+            x1, y1, x2, y2 = roi
             ox, oy = max(0, min(x1, fw)), max(0, min(y1, fh))
             image = frame[oy : max(oy + 1, min(y2, fh)), ox : max(ox + 1, min(x2, fw))]
         blob, scale, padding = _preprocess(image, self.input_hw)

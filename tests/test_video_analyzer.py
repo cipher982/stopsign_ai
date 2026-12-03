@@ -222,7 +222,7 @@ class TestDetectionWorker:
         from stopsign.video_analyzer import VideoAnalyzer
 
         analyzer = VideoAnalyzer.__new__(VideoAnalyzer)
-        analyzer.yolo_stale_frames = MagicMock()
+        analyzer.detector_frames_superseded = MagicMock()
         seen, first_started, release, done = [], threading.Event(), threading.Event(), threading.Event()
 
         def fake_detect(frame, ts, capture_ts, meta):
@@ -242,7 +242,7 @@ class TestDetectionWorker:
         release.set()
         assert done.wait(5)
         assert seen == [1.0, 3.0]
-        analyzer.yolo_stale_frames.inc.assert_called_once()
+        analyzer.detector_frames_superseded.inc.assert_called_once()
 
     def test_detector_gets_a_copy_not_the_frame_being_drawn_on(self):
         import threading
@@ -250,7 +250,7 @@ class TestDetectionWorker:
         from stopsign.video_analyzer import VideoAnalyzer
 
         analyzer = VideoAnalyzer.__new__(VideoAnalyzer)
-        analyzer.yolo_stale_frames = MagicMock()
+        analyzer.detector_frames_superseded = MagicMock()
         got, done = [], threading.Event()
         analyzer._detect_and_track = lambda f, *a: (got.append(f), done.set())
         frame = np.zeros((4, 4, 3), dtype=np.uint8)

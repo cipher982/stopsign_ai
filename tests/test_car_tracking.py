@@ -453,6 +453,7 @@ class TestStopDurationClamping:
         detector = self._make_detector(mock_config, mock_database)
         car = Car(id=1, config=mock_config)
         car.state.raw_speed = 5.0  # Below stop threshold
+        car.state.raw_speed_ready = True  # a measured speed, not the warm-up placeholder
         base = 1000.0
         frame = np.zeros((700, 700, 3), dtype=np.uint8)
 
@@ -1049,3 +1050,56 @@ class TestCaptureCarImage:
         assert car.state.capture.image_captured is False
         assert car.state.capture.image_path == ""
         assert car.state.capture.capture_reason == "local_save_failed"
+
+
+class TestRawSpeedWarmUp:
+    """Before a track has enough points, its speed is unknown, not zero."""
+
+    def test_warm_up_samples_record_unknown_speed_and_first_reading_is_not_halved(self, mock_config):
+        car = Car(id=1, config=mock_config)
+        for i in range(12):
+            x = 1000.0 - 10.0 * i  # 10 px per 0.1 s = 100 px/s
+            car.update((x, 500.0), 1000.0 + 0.1 * i, (x - 50, 450, x + 50, 550))
+        speeds = [sample[7] for sample in car.state.samples]
+        n_points = Car.RAW_SPEED_HISTORY_POINTS
+        assert speeds[: n_points - 1] == [None] * (n_points - 1)
+        assert all(v is not None for v in speeds[n_points - 1 :])
+        # Kalman lag keeps it under the true 100 px/s, but it is not halved by a 0 placeholder.
+        assert speeds[n_points - 1] > 40.0
+
+    def test_unknown_speed_does_not_count_as_stopped(self, mock_config, mock_database):
+        detector = TestStopDurationClamping()._make_detector(mock_config, mock_database)
+        car = Car(id=1, config=mock_config)
+        car.state.raw_speed = 0.0
+        car.state.raw_speed_ready = False
+        car.state.zone.entry_time = 999.0
+        detector._update_stop_duration(car, 1000.0, 999.5)
+        assert car.state.zone.stop_duration == 0.0
+
+
+class TestTrackQuality:
+    def test_counts_against_actual_detector_runs(self, mock_config, mock_database):
+        detector = TestStopDurationClamping()._make_detector(mock_config, mock_database)
+        car = Car(id=1, config=mock_config)
+        car.state.zone.entry_time = 100.0
+        car.state.zone.exit_time = 102.0
+        car.state.zone.time_in_zone = 2.0
+        # Detector ran at 5 Hz (11 runs in the zone) and saw the car on 10 of them.
+        car.state.samples = [[100.0 + 0.2 * i, 0, 0, 0, 0, 0, 0, 10.0, 10.0] for i in range(11) if i != 5]
+
+        class Analyzer:
+            def detections_between(self, a, b):
+                return 11
+
+        detector._video_analyzer = Analyzer()
+        assert detector._track_quality(car) == pytest.approx(10 / 11)
+
+    def test_falls_back_to_15_fps_without_an_analyzer(self, mock_config, mock_database):
+        detector = TestStopDurationClamping()._make_detector(mock_config, mock_database)
+        car = Car(id=1, config=mock_config)
+        car.state.zone.entry_time = 100.0
+        car.state.zone.exit_time = 102.0
+        car.state.zone.time_in_zone = 2.0
+        car.state.samples = [[100.0 + 0.2 * i, 0, 0, 0, 0, 0, 0, 10.0, 10.0] for i in range(11)]
+        detector._video_analyzer = None
+        assert detector._track_quality(car) == pytest.approx(11 / 30)
