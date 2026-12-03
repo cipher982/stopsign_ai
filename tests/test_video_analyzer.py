@@ -211,3 +211,50 @@ class TestDetectionRoi:
         analyzer.config.stop_zone = [(100, 100), (200, 100), (200, 200), (100, 200)]
         analyzer._update_detection_roi()
         analyzer.model.set_roi.assert_called_with((100, 100, 2244, 1185))
+
+
+class TestDetectionWorker:
+    """The detector always works on the newest frame and never blocks the stream loop."""
+
+    def test_waiting_frame_is_replaced_and_newest_is_detected(self):
+        import threading
+
+        from stopsign.video_analyzer import VideoAnalyzer
+
+        analyzer = VideoAnalyzer.__new__(VideoAnalyzer)
+        analyzer.yolo_stale_frames = MagicMock()
+        seen, first_started, release, done = [], threading.Event(), threading.Event(), threading.Event()
+
+        def fake_detect(frame, ts, capture_ts, meta):
+            seen.append(ts)
+            if ts == 1.0:
+                first_started.set()
+                release.wait(5)
+            if ts == 3.0:
+                done.set()
+
+        analyzer._detect_and_track = fake_detect
+        frame = np.zeros((4, 4, 3), dtype=np.uint8)
+        analyzer._submit_for_detection(frame, 1.0, 1.0, {})
+        assert first_started.wait(5)
+        analyzer._submit_for_detection(frame, 2.0, 2.0, {})  # waits, then replaced
+        analyzer._submit_for_detection(frame, 3.0, 3.0, {})
+        release.set()
+        assert done.wait(5)
+        assert seen == [1.0, 3.0]
+        analyzer.yolo_stale_frames.inc.assert_called_once()
+
+    def test_detector_gets_a_copy_not_the_frame_being_drawn_on(self):
+        import threading
+
+        from stopsign.video_analyzer import VideoAnalyzer
+
+        analyzer = VideoAnalyzer.__new__(VideoAnalyzer)
+        analyzer.yolo_stale_frames = MagicMock()
+        got, done = [], threading.Event()
+        analyzer._detect_and_track = lambda f, *a: (got.append(f), done.set())
+        frame = np.zeros((4, 4, 3), dtype=np.uint8)
+        analyzer._submit_for_detection(frame, 1.0, 1.0, {})
+        frame[:] = 255  # the stream loop draws overlays
+        assert done.wait(5)
+        assert got[0].max() == 0

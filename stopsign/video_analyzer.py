@@ -77,7 +77,6 @@ YOLO_MODEL_PATH = os.path.join("/app/models", YOLO_MODEL_NAME)
 # after upstream stalls.
 ANALYZER_CATCHUP_SEC = float(os.getenv("ANALYZER_CATCHUP_SEC", "15"))
 ANALYZER_CATCHUP_KEEP_N = int(os.getenv("ANALYZER_CATCHUP_KEEP_N", "30"))  # keep last N newest frames
-ANALYZER_INFERENCE_INTERVAL_SEC = float(os.getenv("ANALYZER_INFERENCE_INTERVAL_SEC", "5"))
 ANALYZER_HEALTH_PORT = int(os.getenv("ANALYZER_HEALTH_PORT", "8081"))
 ANALYZER_STALL_SEC = float(os.getenv("ANALYZER_STALL_SEC", "120"))
 
@@ -303,7 +302,7 @@ class VideoAnalyzer(VideoAnalyzerStatusMixin):
         self.frames_discarded = Counter("frames_discarded_total", "Frames skipped because they could not be decoded")
         self.yolo_stale_frames = Counter(
             "yolo_stale_frames_total",
-            "Frames whose YOLO inference was skipped because a newer frame was already waiting",
+            "Frames replaced by a newer one before the detector got to them",
         )
         self.current_memory_usage = Gauge("current_memory_usage_bytes", "Current memory usage of the process")
         self.current_cpu_usage = Gauge("current_cpu_usage_percent", "Current CPU usage percentage of the process")
@@ -828,154 +827,57 @@ class VideoAnalyzer(VideoAnalyzerStatusMixin):
         self.avg_brightness.set(float(avg_brightness))
         self.contrast.set(float(contrast))
 
-        # Detect on the newest frame. If a newer frame is already waiting, this
-        # one goes down the fast path so the queue drains instead of growing.
-        # Frame age is not the test: capture -> Redis alone takes ~130ms on cube,
-        # past one frame budget, so an age gate skipped nearly every frame and
-        # fell back to the forced interval below (one inference per 5s).
-        # The forced inference keeps the health contract alive if frames never
-        # stop queueing.
-        frame_age_sec = time.time() - float(capture_ts)
-        pending = self._pending_frame_count()
-        yolo_lag_skip = bool(pending)
-        inference_due = (
-            self.last_inference_at is None or time.time() - self.last_inference_at >= ANALYZER_INFERENCE_INTERVAL_SEC
-        )
-        if yolo_lag_skip and not inference_due:
-            self.yolo_stale_frames.inc()
-            logger.debug(
-                "YOLO skipped: %s newer frame(s) waiting, this one %.0fms old",
-                pending,
-                frame_age_sec * 1000,
-            )
-        should_run_yolo = (ts_for_logic - self.last_yolo_ts) >= self.min_yolo_interval and (
-            not yolo_lag_skip or inference_due
-        )
-
-        if should_run_yolo:
-            # YOLO PATH: Full processing after raw -> processing coordinate setup.
+        # The stream loop never waits for the detector. It hands each frame to the
+        # detection worker, which always takes the newest one and runs back to back;
+        # a frame replaced before the worker got to it is counted in
+        # yolo_stale_frames. With detection inline, drawing and publishing the
+        # stream (~60ms a frame on cube) left no room, so the detector ran on about
+        # 1 frame in 10 and tracks broke between sightings.
+        with self.state_lock:
             self.ensure_raw_dimensions(frame)
-            frame = self.crop_scale_frame(frame)
-            # A processed frame is not proof that YOLO completed. Publish a
-            # separate timestamp only after the detector returns successfully;
-            # pipeline health can then distinguish forwarding from inference.
-            object_detection_start = time.time()
-            processed_frame, boxes = self.detect_objects(frame)
-            inference_at = time.time()
-            self.last_inference_seq = source_metadata.get("source_seq")
-            try:
-                self.last_inference_seq = int(self.last_inference_seq) if self.last_inference_seq is not None else None
-            except (TypeError, ValueError):
-                self.last_inference_seq = None
-            self.last_inference_capture_ts = capture_ts
-            self.last_inference_at = inference_at
-            try:
-                self.redis_client.set(ANALYZER_LAST_INFERENCE_AT_KEY, time.time())
-            except Exception:
-                # Redis health publication is best-effort; the watchdog fails
-                # closed when this durable signal is absent or stale.
-                logger.debug("Could not publish last successful inference timestamp", exc_info=True)
-            object_detection_time = time.time() - object_detection_start
-            self.object_detection_time.observe(object_detection_time)
-            self.object_detection_fps_count += 1
-
-            # Car Tracking - update with new detections
-            car_tracking_start = time.time()
-            cars_before = len(self.car_tracker.get_cars())
-            self.car_tracker.update_cars(boxes, ts_for_logic, processed_frame)
-            cars_after = len(self.car_tracker.get_cars())
-            new_cars = cars_after - cars_before
-
-            if new_cars > 0:
-                metrics.vehicles_tracked.add(new_cars)
-
-            car_tracking_time = time.time() - car_tracking_start
-            self.car_tracking_time.observe(car_tracking_time)
-            self.car_tracking_fps_count += 1
-
-            self.last_yolo_ts = ts_for_logic
-
-            # Stop Detection - only on YOLO frames (state doesn't change between detections)
-            stop_detection_start = time.time()
-            # Only run stop detection for cars detected in this YOLO frame
-            # to avoid stale prev_timestamps inflating stop_duration
-            current_ids = self.car_tracker.current_frame_car_ids
-            active_cars = [
-                car
-                for car in self.car_tracker.get_cars().values()
-                if car.id in current_ids and (not car.state.motion.is_parked or car.state.zone.in_zone)
-            ]
-
-            violations_detected = 0
-
-            with tracer.start_as_current_span("stop_detection") as span:
-                span.set_attribute("cars.active_count", len(active_cars))
-                span.set_attribute("cars.total_count", len(self.car_tracker.get_cars()))
-
-                for car in active_cars:
-                    was_violating = getattr(car.state, "violating_stop", False)
-                    prev_ts = self.car_tracker.prev_timestamps.get(car.id, 0.0)
-                    self.stop_detector.update_car_stop_status(car, ts_for_logic, processed_frame, prev_ts)
-                    is_violating = getattr(car.state, "violating_stop", False)
-                    if is_violating and not was_violating:
-                        violations_detected += 1
-
-                span.set_attribute("violations.total_detected", violations_detected)
-                if violations_detected > 0:
-                    metrics.stop_violations.add(violations_detected)
-                    span.set_attribute("violations.detected_count", violations_detected)
-
-            # A track acquired mid-approach is judged parked until it has moved long
-            # enough to clear that gate, and waiting for it puts the vehicle past the
-            # zone centre where no usable view is left. Take the picture now; the
-            # zone logic above still waits.
-            for car in self.car_tracker.get_cars().values():
-                if car.id in current_ids and car.state.motion.is_parked:
-                    self.stop_detector.capture_if_approaching(car, ts_for_logic, processed_frame)
-
-            stop_detection_time = time.time() - stop_detection_start
-            self.stop_detection_time.observe(stop_detection_time)
-        else:
-            # FAST PATH: Skip YOLO and stop detection; visualization uses existing tracking state.
-            self.ensure_raw_dimensions(frame)
-            frame = self.crop_scale_frame(frame)
-            processed_frame = frame
-            boxes = []
+        frame = self.crop_scale_frame(frame)
+        processed_frame = frame
+        boxes: List = []
+        self._submit_for_detection(frame, ts_for_logic, capture_ts, source_metadata)
 
         # Check debug mode periodically, config updates every frame for instant feedback
         if self.frame_count % 30 == 0:  # Check debug mode every 30 frames
             self.check_debug_mode()
 
         # Check config updates every frame for near-instant reload
-        self.check_config_updates()
+        with self.state_lock:
+            self.check_config_updates()
 
         # Visualization
         visualization_start = time.time()
-        annotated_frame = self.visualize(
-            processed_frame,
-            self.car_tracker.cars,
-            boxes,
-            self.stop_detector,
-            timestamp=ts_for_logic,
-        )
+        with self.state_lock:
+            annotated_frame = self.visualize(
+                processed_frame,
+                self.car_tracker.cars,
+                boxes,
+                self.stop_detector,
+                timestamp=ts_for_logic,
+            )
         visualization_time = time.time() - visualization_start
         self.visualization_time.observe(visualization_time)
         self.visualization_fps_count += 1  # Increment visualization FPS counter
 
-        if self.config.draw_grid:
-            self.draw_gridlines(annotated_frame)
-
-        # Metadata
+        # Metadata (lists the tracked cars, which the detector thread updates)
         metadata_start = time.time()
-        metadata = self.create_metadata(capture_ts=capture_ts, source_metadata=source_metadata)
+        with self.state_lock:
+            if self.config.draw_grid:
+                self.draw_gridlines(annotated_frame)
+            metadata = self.create_metadata(capture_ts=capture_ts, source_metadata=source_metadata)
         self.metadata_creation_time.observe(time.time() - metadata_start)
 
-        self.cars_tracked.set(len(self.car_tracker.get_cars()))
-        cars_in_stop_zone = sum(
-            1
-            for car in self.car_tracker.get_cars().values()
-            if car.state.zone.in_zone and not car.state.motion.is_parked
-        )
+        with self.state_lock:
+            cars_tracked = len(self.car_tracker.get_cars())
+            cars_in_stop_zone = sum(
+                1
+                for car in self.car_tracker.get_cars().values()
+                if car.state.zone.in_zone and not car.state.motion.is_parked
+            )
+        self.cars_tracked.set(cars_tracked)
         self.cars_in_stop_zone.set(cars_in_stop_zone)
 
         # Measure frame processing time
@@ -990,10 +892,141 @@ class VideoAnalyzer(VideoAnalyzerStatusMixin):
             span.set_attribute("frame.brightness", float(avg_brightness))
             span.set_attribute("frame.contrast", float(contrast))
             span.set_attribute("processing.total_duration_seconds", total_time)
-            cars_detected = len(self.car_tracker.get_cars()) if hasattr(self, "car_tracker") else 0
-            span.set_attribute("processing.cars_detected", cars_detected)
+            span.set_attribute("processing.cars_detected", cars_tracked)
 
         return annotated_frame, metadata
+
+    # ------------------------------------------------------------------
+    # Detection worker
+    # ------------------------------------------------------------------
+
+    @property
+    def state_lock(self) -> threading.RLock:
+        """Guards tracker, stop detector and geometry between the stream loop and the detector."""
+        lock = self.__dict__.get("_state_lock")
+        if lock is None:
+            lock = self.__dict__.setdefault("_state_lock", threading.RLock())
+        return lock
+
+    def _submit_for_detection(
+        self, frame: np.ndarray, ts_for_logic: float, capture_ts: float, source_metadata: Dict[str, Any]
+    ) -> None:
+        """Offer a frame to the detector; it replaces any frame still waiting."""
+        if not hasattr(self, "_detect_cv"):
+            self._detect_cv = threading.Condition()
+            self._detect_slot = None
+            threading.Thread(target=self._detection_loop, name="detector", daemon=True).start()
+        # Copy: the stream loop draws overlays on its frame, and vehicle pictures
+        # are cut from the detector's.
+        item = (frame.copy(), ts_for_logic, capture_ts, dict(source_metadata))
+        with self._detect_cv:
+            if self._detect_slot is not None:
+                self.yolo_stale_frames.inc()
+            self._detect_slot = item
+            self._detect_cv.notify()
+
+    def _detection_loop(self) -> None:
+        while True:
+            with self._detect_cv:
+                while self._detect_slot is None:
+                    self._detect_cv.wait()
+                frame, ts_for_logic, capture_ts, source_metadata = self._detect_slot
+                self._detect_slot = None
+            try:
+                self._detect_and_track(frame, ts_for_logic, capture_ts, source_metadata)
+            except Exception as exc:
+                # The health watchdog sees inference stop (last_inference_at goes stale).
+                logger.exception("Detection failed")
+                self.increment_exception_counter(type(exc).__name__, "detection_loop")
+                time.sleep(0.5)
+
+    def _detect_and_track(
+        self, frame: np.ndarray, ts_for_logic: float, capture_ts: float, source_metadata: Dict[str, Any]
+    ) -> None:
+        """Run the detector on one processed frame, then tracking and stop detection."""
+        # A processed frame is not proof that YOLO completed. Publish a
+        # separate timestamp only after the detector returns successfully;
+        # pipeline health can then distinguish forwarding from inference.
+        object_detection_start = time.time()
+        processed_frame, boxes = self.detect_objects(frame)
+        inference_at = time.time()
+        self.last_inference_seq = source_metadata.get("source_seq")
+        try:
+            self.last_inference_seq = int(self.last_inference_seq) if self.last_inference_seq is not None else None
+        except (TypeError, ValueError):
+            self.last_inference_seq = None
+        self.last_inference_capture_ts = capture_ts
+        self.last_inference_at = inference_at
+        try:
+            self.redis_client.set(ANALYZER_LAST_INFERENCE_AT_KEY, time.time())
+        except Exception:
+            # Redis health publication is best-effort; the watchdog fails
+            # closed when this durable signal is absent or stale.
+            logger.debug("Could not publish last successful inference timestamp", exc_info=True)
+        object_detection_time = time.time() - object_detection_start
+        self.object_detection_time.observe(object_detection_time)
+        self.object_detection_fps_count += 1
+
+        with self.state_lock:
+            self._track_and_judge(boxes, ts_for_logic, processed_frame)
+
+    def _track_and_judge(self, boxes: List, ts_for_logic: float, processed_frame: np.ndarray) -> None:
+        # Car Tracking - update with new detections
+        car_tracking_start = time.time()
+        cars_before = len(self.car_tracker.get_cars())
+        self.car_tracker.update_cars(boxes, ts_for_logic, processed_frame)
+        cars_after = len(self.car_tracker.get_cars())
+        new_cars = cars_after - cars_before
+
+        if new_cars > 0:
+            metrics.vehicles_tracked.add(new_cars)
+
+        car_tracking_time = time.time() - car_tracking_start
+        self.car_tracking_time.observe(car_tracking_time)
+        self.car_tracking_fps_count += 1
+
+        self.last_yolo_ts = ts_for_logic
+
+        # Stop Detection - only on YOLO frames (state doesn't change between detections)
+        stop_detection_start = time.time()
+        # Only run stop detection for cars detected in this YOLO frame
+        # to avoid stale prev_timestamps inflating stop_duration
+        current_ids = self.car_tracker.current_frame_car_ids
+        active_cars = [
+            car
+            for car in self.car_tracker.get_cars().values()
+            if car.id in current_ids and (not car.state.motion.is_parked or car.state.zone.in_zone)
+        ]
+
+        violations_detected = 0
+
+        with tracer.start_as_current_span("stop_detection") as span:
+            span.set_attribute("cars.active_count", len(active_cars))
+            span.set_attribute("cars.total_count", len(self.car_tracker.get_cars()))
+
+            for car in active_cars:
+                was_violating = getattr(car.state, "violating_stop", False)
+                prev_ts = self.car_tracker.prev_timestamps.get(car.id, 0.0)
+                self.stop_detector.update_car_stop_status(car, ts_for_logic, processed_frame, prev_ts)
+                is_violating = getattr(car.state, "violating_stop", False)
+                if is_violating and not was_violating:
+                    violations_detected += 1
+
+            span.set_attribute("violations.total_detected", violations_detected)
+            if violations_detected > 0:
+                metrics.stop_violations.add(violations_detected)
+                span.set_attribute("violations.detected_count", violations_detected)
+
+        # A track acquired mid-approach is judged parked until it has moved long
+        # enough to clear that gate, and waiting for it puts the vehicle past the
+        # zone centre where no usable view is left. Take the picture now; the
+        # zone logic above still waits.
+        for car in self.car_tracker.get_cars().values():
+            if car.id in current_ids and car.state.motion.is_parked:
+                self.stop_detector.capture_if_approaching(car, ts_for_logic, processed_frame)
+
+        stop_detection_time = time.time() - stop_detection_start
+        self.stop_detection_time.observe(stop_detection_time)
 
     def ensure_raw_dimensions(self, frame: np.ndarray) -> None:
         """Initialize raw dimensions and geometry from the current frame shape."""
