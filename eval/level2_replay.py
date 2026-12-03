@@ -9,6 +9,7 @@ Output: <eval_root>/level2_passes.parquet
 """
 
 import logging
+import os
 import sys
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -26,12 +27,19 @@ from stopsign.tracking import StopDetector
 logging.disable(logging.WARNING)
 SCALE = 0.75  # production video_processing.scale, crop 0
 CONF = 0.25  # production detector conf_thresh
+REPLAY_HZ = float(os.getenv("REPLAY_HZ", "15"))  # detector rate to simulate (frames are 15 fps)
 VEHICLE_CLASSES_COCO = {1, 2, 3, 5, 6, 7}
 RFDETR_TO_COCO = {2: 1, 3: 2, 4: 3, 6: 5, 7: 6, 8: 7}
 
 
 class FakeAnalyzer:
     raw_width, raw_height = 2560, 1440
+
+    def __init__(self):
+        self.detection_times = []
+
+    def detections_between(self, start_ts, end_ts):
+        return sum(1 for t in self.detection_times if start_ts <= t <= end_ts)
 
     def raw_to_processing_coordinates(self, x, y):
         return x * SCALE, y * SCALE
@@ -47,7 +55,7 @@ class FakeAnalyzer:
 
 
 def verdict(p):
-    """Same triple gate as Database.get_pass_scores (database.py)."""
+    """Same gate as Database.get_pass_stop_scores (stopsign/database.py); keep in step."""
     tiz = p.get("time_in_zone") or 0.0
     min_spd = p.get("min_speed") if p.get("min_speed") is not None else 999.0
     stop_dur = p.get("stop_duration") or 0.0
@@ -73,14 +81,21 @@ def replay(dets, frames, config):
         db = MagicMock()
         tracker = CarTracker(config, db)
         detector = StopDetector(config, db)
-        detector.set_video_analyzer(FakeAnalyzer())
+        analyzer = FakeAnalyzer()
+        detector.set_video_analyzer(analyzer)
         bytetrack = sv.ByteTrack(
             track_activation_threshold=0.5, lost_track_buffer=30, minimum_matching_threshold=0.8, frame_rate=15
         )
         cd = by_clip.get(clip_id)
         per_frame = {k: v for k, v in cd.groupby("frame_idx")} if cd is not None else {}
         start = len(passes)
+        last_kept = -1e18
         for f in fr.sort_values("frame_idx").itertuples():
+            # REPLAY_HZ below 15 keeps only the frames a slower detector would reach.
+            if REPLAY_HZ < 15 and float(f.ts) - last_kept < 1.0 / REPLAY_HZ - 1e-3:
+                continue
+            last_kept = float(f.ts)
+            analyzer.detection_times.append(last_kept)
             d = per_frame.get(f.frame_idx)
             boxes = []
             if d is not None and len(d):
@@ -116,6 +131,9 @@ def replay(dets, frames, config):
                     "time_in_zone": p.get("time_in_zone"),
                     "min_speed": p.get("min_speed"),
                     "stop_duration": p.get("stop_duration"),
+                    "entry_speed": p.get("entry_speed"),
+                    "decel_score": p.get("decel_score"),
+                    "track_quality": p.get("track_quality"),
                     "verdict": verdict(p),
                 }
             )
@@ -135,7 +153,7 @@ if __name__ == "__main__":
             d["cls"] = d.cls.map(RFDETR_TO_COCO)
         res = replay(d, frames, config)
         for r in res:
-            r["candidate"] = name
+            r["candidate"] = name if REPLAY_HZ == 15 else f"{name}@{REPLAY_HZ:g}hz"
         rows += res
         print(f"{name}: {len(res)} passes", flush=True)
-    pd.DataFrame(rows).to_parquet(root / "level2_passes.parquet")
+    pd.DataFrame(rows).to_parquet(root / os.getenv("REPLAY_OUT", "level2_passes.parquet"))

@@ -1,6 +1,7 @@
 """Compare each candidate's recorded passes with the gold model's passes on the same clips."""
 
 import json
+import os
 
 import pandas as pd
 from common import ROOT
@@ -26,7 +27,7 @@ def match(g, c):
 
 
 if __name__ == "__main__":
-    passes = pd.read_parquet(ROOT / "level2_passes.parquet")
+    passes = pd.read_parquet(ROOT / os.getenv("PASSES", "level2_passes.parquet"))
     clips = pd.read_parquet(ROOT / "clips.parquet").set_index("clip_id")
     gold = passes[passes.candidate == GOLD]
     rows, confusion = [], {}
@@ -67,7 +68,7 @@ if __name__ == "__main__":
         )
         confusion[cand] = {f"{a} -> {b}": n for (a, b), n in sorted(conf.items())}
     res = pd.DataFrame(rows).sort_values("pass_recall", ascending=False)
-    res.to_csv(ROOT / "level2.csv", index=False)
-    (ROOT / "level2_confusion.json").write_text(json.dumps(confusion, indent=2))
+    res.to_csv(ROOT / os.getenv("OUT_CSV", "level2.csv"), index=False)
+    (ROOT / os.getenv("OUT_CONF", "level2_confusion.json")).write_text(json.dumps(confusion, indent=2))
     print(res.to_string(index=False))
     print(json.dumps({"gold_verdicts": gold.verdict.value_counts().to_dict()}))

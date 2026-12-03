@@ -5,12 +5,14 @@ runs: the frame scaled by video_processing.scale, OnnxYoloDetector with its thre
 and the ROI VideoAnalyzer.detection_roi() derives from the zone config. Boxes go back to
 raw pixels so level2_replay.py treats them like any other candidate.
 
-Usage (in the stopsign_src venv): level2_prod.py <model.onnx> <name> [shard nshards]
+Usage (in the stopsign_src venv): level2_prod.py <model.onnx|model.xml> <name> [shard nshards [fp32.onnx]]
+An OpenVINO .xml needs the fp32 ONNX of the same model as the 5th argument (for input shape).
 Shards write l2parts/<name>.part<shard>.parquet; the last one to finish merges them.
 Env YOLO_CPU_THREADS / YOLO_ROI / YOLO_ROI_PAD_PX as in production.
 Output: l2dets/<name>.parquet
 """
 
+import os
 import sys
 import time
 from types import SimpleNamespace
@@ -31,7 +33,26 @@ if __name__ == "__main__":
     model_path, name = sys.argv[1], sys.argv[2]
     shard, nshards = (int(sys.argv[3]), int(sys.argv[4])) if len(sys.argv) > 4 else (0, 1)
     config = Config(str(ROOT / "config.yaml"))
-    det = OnnxYoloDetector(model_path, device="cpu", conf_thresh=0.25, nms_iou_thresh=0.7)
+    if model_path.endswith(".xml"):
+        # OpenVINO IR: same detector code, with the runtime session swapped for an OpenVINO one.
+        import openvino as ov
+
+        det = OnnxYoloDetector(sys.argv[5], device="cpu", conf_thresh=0.25, nms_iou_thresh=0.7)
+        compiled = ov.Core().compile_model(
+            model_path,
+            "CPU",
+            {"INFERENCE_NUM_THREADS": int(os.getenv("YOLO_CPU_THREADS", "4")), "PERFORMANCE_HINT": "LATENCY"},
+        )
+        request = compiled.create_infer_request()
+
+        class _OvSession:
+            def run(self, _names, feeds):
+                request.infer({0: next(iter(feeds.values()))})
+                return [request.get_output_tensor(0).data.copy()]
+
+        det.session = _OvSession()
+    else:
+        det = OnnxYoloDetector(model_path, device="cpu", conf_thresh=0.25, nms_iou_thresh=0.7)
 
     # The analyzer's own ROI code, on a stand-in carrying just what it reads.
     fake = SimpleNamespace(config=config, raw_width=2560, raw_height=1440, model=det)
