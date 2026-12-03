@@ -3,6 +3,8 @@
 import json
 import logging
 import os
+import re
+import shutil
 import subprocess
 import time
 from datetime import datetime
@@ -37,8 +39,19 @@ CLIP_MAX_RETRIES = int(os.getenv("CLIP_MAX_RETRIES", "3"))
 # Segment window: HLS_LIST_SIZE * 2s per segment. Passes older than this can't have clips built.
 _HLS_LIST_SIZE = int(os.getenv("HLS_LIST_SIZE", "450"))
 CLIP_SEGMENT_WINDOW_SEC = _HLS_LIST_SIZE * 2 + 60  # segments window + buffer
-# Local clip retention: keep last N clips on disk (older ones pruned after MinIO upload)
+# Local clip retention: keep last N clips on disk. Only clips whose pass is
+# clip_status='ready' (uploaded to MinIO) are ever pruned; a clip that is still
+# 'local' is the only copy once its HLS segments rotate out, so it stays even if
+# that leaves the directory over the cap.
 LOCAL_CLIP_MAX_COUNT = int(os.getenv("LOCAL_CLIP_MAX_COUNT", "200"))
+# Disk-safety floor for the clip volume. Below this much free space the worker
+# stops building new clips (and logs an error) instead of deleting un-uploaded
+# ones. 0 disables the check.
+CLIP_MIN_FREE_BYTES = int(os.getenv("CLIP_MIN_FREE_BYTES", str(20 * 1024**3)))
+CLIP_LOW_DISK_LOG_INTERVAL_SEC = 300.0
+_CLIP_NAME_RE = re.compile(r"^clip_(\d+)_\d+\.mp4$")
+_last_low_disk_log = 0.0
+_last_over_cap_log = 0.0
 # Calibrated on production (March 2, 2026): remove env-driven drift for this
 # side project and keep alignment behavior explicit in code.
 CLIP_TIME_OFFSET_SEC = 5.5
@@ -278,22 +291,79 @@ def _ensure_clip_bucket():
         logger.warning("Failed to ensure clip bucket: %s", e)
 
 
-def _prune_local_clips():
-    """Remove oldest local clips to stay within LOCAL_CLIP_MAX_COUNT."""
+def _clip_pass_id(name: str) -> int | None:
+    match = _CLIP_NAME_RE.match(name)
+    return int(match.group(1)) if match else None
+
+
+def _prune_local_clips(db) -> None:
+    """Remove the oldest uploaded clips so the directory holds LOCAL_CLIP_MAX_COUNT.
+
+    A clip is prunable only when its pass has clip_status 'ready' (its MinIO
+    upload succeeded). Clips still 'local', or whose status cannot be read, are
+    kept; if they alone push the directory over the cap, log it and keep them.
+    """
+    global _last_over_cap_log
     try:
         clip_dir = Path(CLIP_DIR)
-        clips = sorted(clip_dir.glob("clip_*.mp4"), key=lambda p: p.stat().st_mtime)
-        if len(clips) > LOCAL_CLIP_MAX_COUNT:
-            to_remove = len(clips) - LOCAL_CLIP_MAX_COUNT
-            for clip in clips[:to_remove]:
-                try:
-                    clip.unlink()
-                    logger.debug("Pruned old clip: %s", clip.name)
-                except OSError as e:
-                    logger.warning("Failed to prune %s: %s", clip.name, e)
-            logger.info("Pruned %d old clips to maintain %d limit", to_remove, LOCAL_CLIP_MAX_COUNT)
+        clips = list(clip_dir.glob("clip_*.mp4"))
+        if len(clips) <= LOCAL_CLIP_MAX_COUNT:
+            return
+
+        ids = {pid for pid in (_clip_pass_id(p.name) for p in clips) if pid is not None}
+        statuses = db.get_clip_statuses(sorted(ids)) if ids else {}
+        prunable = [p for p in clips if statuses.get(_clip_pass_id(p.name)) == "ready"]
+        prunable.sort(key=lambda p: p.stat().st_mtime)
+
+        excess = len(clips) - LOCAL_CLIP_MAX_COUNT
+        removed = 0
+        for clip in prunable[:excess]:
+            try:
+                clip.unlink()
+                removed += 1
+                logger.debug("Pruned uploaded clip: %s", clip.name)
+            except OSError as e:
+                logger.warning("Failed to prune %s: %s", clip.name, e)
+        if removed:
+            logger.info("Pruned %d uploaded clips to maintain %d limit", removed, LOCAL_CLIP_MAX_COUNT)
+
+        held = excess - removed
+        if held > 0:
+            now = time.monotonic()
+            if now - _last_over_cap_log >= CLIP_LOW_DISK_LOG_INTERVAL_SEC:
+                _last_over_cap_log = now
+                logger.error(
+                    "Clip dir over cap: %d clips on disk (cap %d); keeping %d that are not uploaded to MinIO yet",
+                    len(clips) - removed,
+                    LOCAL_CLIP_MAX_COUNT,
+                    held,
+                )
     except Exception as e:
         logger.warning("Clip pruning error: %s", e)
+
+
+def _clip_disk_has_room() -> bool:
+    """False when free space on the clip volume is under CLIP_MIN_FREE_BYTES."""
+    global _last_low_disk_log
+    if CLIP_MIN_FREE_BYTES <= 0:
+        return True
+    try:
+        free = shutil.disk_usage(CLIP_DIR).free
+    except OSError as e:
+        logger.warning("Clip disk check failed for %s: %s", CLIP_DIR, e)
+        return True
+    if free >= CLIP_MIN_FREE_BYTES:
+        return True
+    now = time.monotonic()
+    if now - _last_low_disk_log >= CLIP_LOW_DISK_LOG_INTERVAL_SEC:
+        _last_low_disk_log = now
+        logger.error(
+            "Clip disk floor reached: %d bytes free on %s (floor %d); not building new clips, keeping existing ones",
+            free,
+            CLIP_DIR,
+            CLIP_MIN_FREE_BYTES,
+        )
+    return False
 
 
 def _get_retry_count(clip_error: str | None) -> int:
@@ -368,11 +438,16 @@ def _build_clip_for_pass(app, pass_data) -> bool:
         uploaded = _upload_clip_to_minio(clip_path, clip_filename)
         if uploaded:
             app.state.db.update_clip_status(pass_data.id, "ready", clip_path=clip_filename)
-            _prune_local_clips()
+            _prune_local_clips(app.state.db)
         else:
             # MinIO unavailable — serve locally, worker will retry upload later
             app.state.db.update_clip_status(pass_data.id, "local", clip_path=clip_filename)
         return True
+
+    if not _clip_disk_has_room():
+        # Leave clip_status untouched so the pass is retried while its
+        # segments last; never delete un-uploaded clips to make room.
+        return False
 
     selected = _select_segments_for_window(segments, clip_start, clip_end)
 
@@ -452,7 +527,7 @@ def _build_clip_for_pass(app, pass_data) -> bool:
         uploaded = _upload_clip_to_minio(clip_path, clip_filename)
         if uploaded:
             app.state.db.update_clip_status(pass_data.id, "ready", clip_path=clip_filename)
-            _prune_local_clips()
+            _prune_local_clips(app.state.db)
         else:
             # MinIO unavailable — serve locally, worker will retry upload later
             app.state.db.update_clip_status(pass_data.id, "local", clip_path=clip_filename)

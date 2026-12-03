@@ -447,6 +447,15 @@ class Database:
             )
 
     @log_execution_time
+    def get_clip_statuses(self, pass_ids: list[int]) -> dict[int, str | None]:
+        """Map pass id -> clip_status for the given ids (missing ids are omitted)."""
+        if not pass_ids:
+            return {}
+        with self.Session() as session:
+            rows = session.query(VehiclePass.id, VehiclePass.clip_status).filter(VehiclePass.id.in_(pass_ids)).all()
+            return {row.id: row.clip_status for row in rows}
+
+    @log_execution_time
     def update_clip_status(
         self,
         pass_id: int,
