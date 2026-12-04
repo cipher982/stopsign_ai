@@ -1325,6 +1325,30 @@ wheels = [
 ]
 
 [[package]]
+name = "openvino"
+version = "2026.5.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "numpy" },
+    { name = "openvino-telemetry" },
+]
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/f0/e6/70a1968be1dc55eac846553615f7e934ad1cfd53c63d95cbdbef2e5724c7/openvino-2026.5.0-23836-cp312-cp312-macosx_11_0_arm64.whl", hash = "sha256:5610695f573834690d0ffe519dad048b10bf5a2ac482c24d0185fdaf534f2a5b", size = 34583934, upload-time = "2026-11-30T09:51:10.93Z" },
+    { url = "https://files.pythonhosted.org/packages/bf/8e/5e8e7909ba473e5f1af07d0027daa903e7d81706a2cfac3acb8b070e884e/openvino-2026.5.0-23836-cp312-cp312-manylinux_2_28_x86_64.whl", hash = "sha256:8b179ce58daa77b753e9fd50ca3029c9bbdf0bda073362bdd572bbaab39f6b68", size = 59645207, upload-time = "2026-11-30T09:51:14.816Z" },
+    { url = "https://files.pythonhosted.org/packages/c3/c8/8bc63f8637a9e76874f48faa4177d0a98740ff5d6b4247c36b06481ed359/openvino-2026.5.0-23836-cp312-cp312-manylinux_2_35_aarch64.whl", hash = "sha256:2e4f8d51b009ee5a363037399bf443b7297781a471435c1a1866c83ef4886d9c", size = 31389896, upload-time = "2026-11-30T09:51:17.981Z" },
+    { url = "https://files.pythonhosted.org/packages/80/1d/8f02b1cbe13ba4b6479db1f7c2658bb55507d7f0afde616ded73eee71023/openvino-2026.5.0-23836-cp312-cp312-win_amd64.whl", hash = "sha256:230875c405c223e425bf979db09637f37e44cefe2897f5909c75a1a07b6a5c36", size = 86806678, upload-time = "2026-11-30T09:51:22.585Z" },
+]
+
+[[package]]
+name = "openvino-telemetry"
+version = "2026.5.1"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/a2/bf/76920d5b652e4a7274f4d63e1e12daf2c8265ead36bba02be81563513c0a/openvino_telemetry-2026.5.1.tar.gz", hash = "sha256:52524b9c3b483c2fa78c9d542f4a181f26edeef6a07a21d0690a91e4eb7da1aa", size = 21709, upload-time = "2026-12-02T09:43:45.085Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/ce/1b/9d0d1df4de2a1980a79568a7f2609a75c905112b6af3bd184ae5e548696e/openvino_telemetry-2026.5.1-py3-none-any.whl", hash = "sha256:84f5bebf40a70fd442c78fdd7b2c62087cee05594610c538c85917819a6a65cf", size = 28071, upload-time = "2026-12-02T09:43:44.161Z" },
+]
+
+[[package]]
 name = "packaging"
 version = "24.1"
 source = { registry = "https://pypi.org/simple" }
@@ -2008,6 +2032,7 @@ ml = [
     { name = "onnxruntime", marker = "sys_platform != 'linux'" },
     { name = "onnxruntime-gpu", marker = "sys_platform == 'linux'" },
     { name = "opencv-python-headless" },
+    { name = "openvino" },
     { name = "prometheus-client" },
     { name = "psutil" },
     { name = "pytz" },
@@ -2054,6 +2079,7 @@ requires-dist = [
     { name = "opentelemetry-instrumentation-redis", specifier = ">=0.55b1" },
     { name = "opentelemetry-instrumentation-requests", specifier = ">=0.55b1" },
     { name = "opentelemetry-instrumentation-sqlalchemy", marker = "extra == 'db'", specifier = ">=0.55b1" },
+    { name = "openvino", marker = "extra == 'ml'", specifier = ">=2026.5.0" },
     { name = "pillow", marker = "extra == 'web'", specifier = ">=10.4.0" },
     { name = "prometheus-client", marker = "extra == 'ml'", specifier = ">=0.20.0" },
     { name = "psutil", marker = "extra == 'ml'", specifier = ">=5.9.0" },

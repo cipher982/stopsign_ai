@@ -16,11 +16,15 @@ WORKDIR /app
 
 # Download ONNX model early — this layer almost never changes
 # Override YOLO_MODEL_NAME build arg to switch models. Compare candidates with eval/ first.
-ARG YOLO_MODEL_NAME=yolo26s-320x640.onnx
-ARG YOLO_MODEL_RELEASE=v0.4.0-onnx
+# An OpenVINO model (*.xml) also needs its weights file (*.bin) from the same release.
+ARG YOLO_MODEL_NAME=yolo26s-320x640-int8.xml
+ARG YOLO_MODEL_RELEASE=v0.5.0-models
 RUN mkdir -p /app/models && \
-    curl -L "https://github.com/cipher982/stopsign_ai/releases/download/${YOLO_MODEL_RELEASE}/${YOLO_MODEL_NAME}" \
-    -o "/app/models/${YOLO_MODEL_NAME}"
+    base="https://github.com/cipher982/stopsign_ai/releases/download/${YOLO_MODEL_RELEASE}" && \
+    curl -fL "${base}/${YOLO_MODEL_NAME}" -o "/app/models/${YOLO_MODEL_NAME}" && \
+    case "${YOLO_MODEL_NAME}" in *.xml) \
+      curl -fL "${base}/${YOLO_MODEL_NAME%.xml}.bin" -o "/app/models/${YOLO_MODEL_NAME%.xml}.bin";; \
+    esac
 
 # Install dependencies with BuildKit cache mount
 COPY pyproject.toml uv.lock ./

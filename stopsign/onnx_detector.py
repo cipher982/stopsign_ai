@@ -134,6 +134,39 @@ def _cpu_threads() -> int:
     return max(1, int(os.getenv("YOLO_CPU_THREADS", "4")))
 
 
+class _OpenVinoSession:
+    """The slice of onnxruntime.InferenceSession the detector uses, backed by OpenVINO."""
+
+    class _Input:
+        def __init__(self, name: str, shape: list):
+            self.name = name
+            self.shape = shape
+
+    def __init__(self, model_path: str, threads: int):
+        import openvino as ov
+
+        compiled = ov.Core().compile_model(
+            model_path,
+            "CPU",
+            {"INFERENCE_NUM_THREADS": threads, "PERFORMANCE_HINT": "LATENCY", "NUM_STREAMS": 1},
+        )
+        port = compiled.inputs[0]
+        shape = port.get_partial_shape()
+        dims = [d.get_length() if d.is_static else None for d in shape]
+        self._input = self._Input(port.get_any_name(), dims)
+        self._request = compiled.create_infer_request()
+
+    def get_inputs(self) -> list:
+        return [self._input]
+
+    def get_providers(self) -> list[str]:
+        return ["OpenVINO:CPU"]
+
+    def run(self, _output_names, feeds: dict) -> list[np.ndarray]:
+        self._request.infer({0: next(iter(feeds.values()))})
+        return [self._request.get_output_tensor(0).data.copy()]
+
+
 class OnnxYoloDetector:
     """ONNX Runtime YOLO detector with ByteTrack tracking."""
 
@@ -144,20 +177,30 @@ class OnnxYoloDetector:
         conf_thresh: float = 0.25,
         nms_iou_thresh: float = 0.7,
     ):
-        # Build provider list based on device
-        if device.startswith("cuda"):
-            providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+        if model_path.endswith(".xml"):
+            # OpenVINO IR (the .bin beside it holds the weights). Used for the int8
+            # model: on this Zen 3 CPU (AVX2, no VNNI) ORT's int8 kernels lose to fp32,
+            # OpenVINO's run it in about half the fp32 time.
+            self.session = _OpenVinoSession(model_path, _cpu_threads())
+            self.backend = "openvino"
+            thread_desc: object = _cpu_threads()
         else:
-            providers = ["CPUExecutionProvider"]
+            # Build provider list based on device
+            if device.startswith("cuda"):
+                providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+            else:
+                providers = ["CPUExecutionProvider"]
 
-        options = ort.SessionOptions()
-        if not device.startswith("cuda"):
-            options.intra_op_num_threads = _cpu_threads()
-            options.inter_op_num_threads = 1
-            options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
-        options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+            options = ort.SessionOptions()
+            if not device.startswith("cuda"):
+                options.intra_op_num_threads = _cpu_threads()
+                options.inter_op_num_threads = 1
+                options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+            options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+            self.session = ort.InferenceSession(model_path, options, providers=providers)
+            self.backend = "onnxruntime"
+            thread_desc = options.intra_op_num_threads or "ort-default"
 
-        self.session = ort.InferenceSession(model_path, options, providers=providers)
         model_input = self.session.get_inputs()[0]
         self.input_name = model_input.name
         # Static exports carry their size (e.g. 320x640); a dynamic one falls back to 640 square.
@@ -182,7 +225,7 @@ class OnnxYoloDetector:
             "OnnxYoloDetector ready — providers: %s, input=%s, threads=%s, conf=%.2f, nms_iou=%.2f",
             self.session.get_providers(),
             self.input_hw,
-            options.intra_op_num_threads or "ort-default",
+            f"{self.backend}/{thread_desc}",
             conf_thresh,
             nms_iou_thresh,
         )

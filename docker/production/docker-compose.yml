@@ -48,8 +48,8 @@ services:
       network: host
       dockerfile: docker/production/Dockerfile.processor
       args:
-        YOLO_MODEL_NAME: ${YOLO_MODEL_NAME:-yolo26s-320x640.onnx}
-        YOLO_MODEL_RELEASE: ${YOLO_MODEL_RELEASE:-v0.4.0-onnx}
+        YOLO_MODEL_NAME: ${YOLO_MODEL_NAME:-yolo26s-320x640-int8.xml}
+        YOLO_MODEL_RELEASE: ${YOLO_MODEL_RELEASE:-v0.5.0-models}
     dns:
       - 100.100.100.100  # Tailscale MagicDNS for .ts.net names
       - 1.1.1.1          # Cloudflare fallback for public names (MinIO sslip.io, etc)
