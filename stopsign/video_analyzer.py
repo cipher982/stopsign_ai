@@ -207,6 +207,9 @@ class VideoAnalyzer(VideoAnalyzerStatusMixin):
             "inference_age_seconds": inference_age,
             "queue_depth": queue_depth,
             "stale_dropped_count": self.stale_dropped_count,
+            # Share of published frames the detector ran on. Stop verdicts are calibrated at
+            # every frame (15/s); eval/README.md "Findings" shows full stops lost below that.
+            **self._detection_share_evidence(now),
             "reason": reason or self.last_stage_reason,
             "updated_at": now,
         }
@@ -595,6 +598,7 @@ class VideoAnalyzer(VideoAnalyzerStatusMixin):
 
                 self.last_output_seq = source_seq
                 self.last_output_capture_ts = capture_ts
+                self._output_times.append(float(capture_ts))
                 self.store_frame_data(processed_frame, metadata)
                 now_ts = time.time()
                 self.last_processed_time = now_ts
@@ -947,6 +951,33 @@ class VideoAnalyzer(VideoAnalyzerStatusMixin):
         if times is None:
             times = self.__dict__.setdefault("_detection_times_buf", deque(maxlen=9000))
         return times
+
+    DETECT_SHARE_WINDOW_SEC = 300.0
+
+    @property
+    def _output_times(self) -> "deque[float]":
+        """Capture timestamps of recently published frames (matches _detection_times)."""
+        times = self.__dict__.get("_output_times_buf")
+        if times is None:
+            times = self.__dict__.setdefault("_output_times_buf", deque(maxlen=9000))
+        return times
+
+    def _detection_share_evidence(self, now: float) -> Dict[str, Any]:
+        """Detected / published frames over the last DETECT_SHARE_WINDOW_SEC, recomputed every 5 s."""
+        cached = self.__dict__.get("_detect_share_cache")
+        if cached is not None and now - cached[0] < 5.0:
+            return cached[1]
+        window = self.DETECT_SHARE_WINDOW_SEC
+        outputs = list(self._output_times)
+        evidence: Dict[str, Any] = {"detect_window_seconds": window, "detect_window_frames": 0, "detect_share": None}
+        if outputs:
+            newest = outputs[-1]
+            frames = sum(1 for t in outputs if t >= newest - window)
+            detected = self.detections_between(newest - window, newest)
+            evidence["detect_window_frames"] = frames
+            evidence["detect_share"] = round(min(1.0, detected / frames), 4) if frames else None
+        self.__dict__["_detect_share_cache"] = (now, evidence)
+        return evidence
 
     def detections_between(self, start_ts: float, end_ts: float) -> int:
         """How many detector runs fell in [start_ts, end_ts] (capture time). Used for track quality."""

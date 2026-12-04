@@ -258,3 +258,25 @@ class TestDetectionWorker:
         frame[:] = 255  # the stream loop draws overlays
         assert done.wait(5)
         assert got[0].max() == 0
+
+
+class TestDetectionShareEvidence:
+    def test_share_of_published_frames_the_detector_ran_on(self):
+        from stopsign.video_analyzer import VideoAnalyzer
+
+        analyzer = VideoAnalyzer.__new__(VideoAnalyzer)
+        for i in range(300):  # 20 s at 15 fps
+            analyzer._output_times.append(1000.0 + i / 15)
+            if i % 2 == 0:
+                analyzer._detection_times.append(1000.0 + i / 15)
+        evidence = analyzer._detection_share_evidence(now=2000.0)
+        assert evidence["detect_window_frames"] == 300
+        assert evidence["detect_share"] == 0.5
+
+    def test_no_frames_yet_is_unknown(self):
+        from stopsign.video_analyzer import VideoAnalyzer
+
+        analyzer = VideoAnalyzer.__new__(VideoAnalyzer)
+        evidence = analyzer._detection_share_evidence(now=2000.0)
+        assert evidence["detect_share"] is None
+        assert evidence["detect_window_frames"] == 0
