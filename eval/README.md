@@ -23,3 +23,18 @@ venv in `stopsign_src/` for the replay. Copy the live `/app/config/config.yaml` 
 
 To evaluate a new model: add it to a job list, rerun steps 3-5 for it, add it to a `level2_detect.py`
 call and rerun 8-9. Everything is cached per model, so nothing else reruns.
+
+## Findings worth keeping (2026-12-03)
+
+- **Verdicts depend on detector rate.** The tracker's speed filters count samples and were
+  calibrated (Feb 2026) at 15 detections/s. Replaying the 96 passes with gold detections at a
+  simulated rate (`REPLAY_HZ`, `rate_score.py`): full stops kept 11/11 at 15/s, 6/11 at 10/s,
+  4/11 at 5/s (after the warm-up and track-quality fixes in a25b178f; before them 3/11 and 0/11).
+  Production must detect every frame; `detector_frames_superseded_total` rising means it is not.
+- **Time-based speed filters were tried and rejected.** Expressing the median windows, EMA and
+  decel slope in seconds helped slightly at 5-10/s but dropped full stops to 5/11 at 15/s:
+  min_speed rose (e.g. 8 -> 16 px/s) past the `< 12` gate. Any filter change moves the stop
+  calibration, and the gold model runs through the same tracker, so this eval cannot recalibrate
+  it. That needs hand-labelled stops.
+- **int8:** OpenVINO int8 matches fp32 on passes and full stops; ONNX Runtime int8 is slower than
+  fp32 on cube's Zen 3 (no VNNI) unless u8s8 + reduce_range, and loses more boxes.
