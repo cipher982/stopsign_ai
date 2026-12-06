@@ -68,6 +68,9 @@ services:
       RELEASE_GENERATION: ${RELEASE_GENERATION:-unknown}
       SOURCE_COMMIT: ${SOURCE_COMMIT:-unknown}
       PROJECT_IDENTITY: ${PROJECT_IDENTITY:-is844go80k088kcgo88s8cs8}
+      # OpenCV pool workers yield-spin after every parallel op (resize, blend);
+      # at 14 fps that spin cost ~0.3-0.9 cores with no latency gain (2026-12-05).
+      OPENCV_THREAD_POOL_ACTIVE_WAIT_WORKER: ${OPENCV_THREAD_POOL_ACTIVE_WAIT_WORKER:-0}
       # Run on EPYC 7B13 CPU so RTX 3090 GPU 0 can idle in P8 (~23 W) instead of
       # staying pinned in P2 (~120 W) 24/7 at 0% utilization.
       YOLO_DEVICE: ${YOLO_DEVICE:-cpu}
