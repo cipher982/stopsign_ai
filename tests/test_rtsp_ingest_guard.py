@@ -14,6 +14,8 @@ import time
 import numpy as np
 import pytest
 
+import stopsign.service_status as status_module
+
 
 def _load(monkeypatch, **env):
     monkeypatch.setenv("PROMETHEUS_PORT", "8080")
@@ -338,3 +340,52 @@ def test_capture_loop_restarts_capture_when_starvation_persists(monkeypatch):
         service.should_stop.set()
 
     assert exits == [1]
+
+
+def _ready_service(monkeypatch, module):
+    service = module.RTSPToRedis()
+    service.redis_client = _live_redis()
+    service.processing_thread = type("_Alive", (), {"is_alive": lambda self: True})()
+    monkeypatch.setattr(service, "get_uptime_seconds", lambda: 10_000.0)
+    service.last_push_ts = time.time()
+    return service
+
+
+def test_old_errors_do_not_latch_readiness(monkeypatch):
+    """A burst of Redis errors days ago must not keep /ready failing forever.
+
+    On 2026-12-02 Redis timeouts pushed the lifetime error count past 100 and
+    /ready returned 503 for days while capture ran at full rate.
+    """
+    module = _load(monkeypatch)
+    service = _ready_service(monkeypatch, module)
+
+    class _Clock:
+        now = time.time() - 3600
+
+        def time(self):
+            return self.now
+
+    clock = _Clock()
+    monkeypatch.setattr(status_module, "time", clock)
+    for _ in range(150):
+        service.record_redis_error()
+    clock.now += 3600
+
+    report = service.get_readiness_report()
+    assert report["error_count"] == 150
+    assert report["recent_error_count"] == 0
+    assert report["ready"] is True, report["reason"]
+
+
+def test_a_current_error_storm_fails_readiness_with_a_reason(monkeypatch):
+    module = _load(monkeypatch)
+    service = _ready_service(monkeypatch, module)
+
+    for _ in range(150):
+        service.record_redis_error()
+
+    report = service.get_readiness_report()
+    assert report["ready"] is False
+    assert report["recent_error_count"] == 150
+    assert "150 errors in the last 300s" in report["reason"]

@@ -11,11 +11,18 @@ Architecture:
 
 import logging
 import time
+from collections import deque
 from threading import RLock
 from typing import Any
 from typing import Dict
 
 logger = logging.getLogger(__name__)
+
+# Health judges errors over a recent window, not the lifetime total. A lifetime
+# count latched rtsp_to_redis unhealthy for days after one bad Redis evening
+# (2026-12-02) while capture had long since recovered.
+ERROR_WINDOW_SEC = 300.0
+ERROR_WINDOW_LIMIT = 100
 
 
 class ServiceStatusMixin:
@@ -52,6 +59,8 @@ class ServiceStatusMixin:
             # Service-specific metrics (extensible)
             "custom_metrics": {},
         }
+        # (timestamp, amount) of each error_count increment, for the health window
+        self._error_events: deque = deque()
 
     def update_status_metric(self, key: str, value: Any) -> None:
         """Thread-safe update of a runtime status metric."""
@@ -68,9 +77,24 @@ class ServiceStatusMixin:
     def increment_counter(self, key: str, amount: int = 1) -> None:
         """Thread-safe increment of counter metrics."""
         with self._status_lock:
+            now = time.time()
             current = self._runtime_status.get(key, 0)
             self._runtime_status[key] = current + amount
-            self._runtime_status["last_status_update"] = time.time()
+            self._runtime_status["last_status_update"] = now
+            if key == "error_count":
+                self._error_events.append((now, amount))
+                self._prune_error_events(now)
+
+    def _prune_error_events(self, now: float) -> None:
+        cutoff = now - ERROR_WINDOW_SEC
+        while self._error_events and self._error_events[0][0] < cutoff:
+            self._error_events.popleft()
+
+    def recent_error_count(self, now: float | None = None) -> int:
+        """Errors recorded in the last ERROR_WINDOW_SEC seconds."""
+        with self._status_lock:
+            self._prune_error_events(time.time() if now is None else now)
+            return sum(amount for _, amount in self._error_events)
 
     def get_status_snapshot(self) -> Dict[str, Any]:
         """Get thread-safe snapshot of current runtime status."""
@@ -128,11 +152,12 @@ class ServiceStatusMixin:
         """
         status = self.get_status_snapshot()
         uptime = self.get_uptime_seconds()
+        recent_errors = self.recent_error_count()
 
         # Basic health logic - services can override for specific needs
         is_healthy = (
             uptime > 5.0  # Running for at least 5 seconds
-            and status["error_count"] < 100  # Not too many errors
+            and recent_errors < ERROR_WINDOW_LIMIT  # Not too many recent errors
             and time.time() - status["last_status_update"] < 300  # Updated recently
         )
 
@@ -143,6 +168,8 @@ class ServiceStatusMixin:
             "last_update": status["last_status_update"],
             "current_fps": status["current_fps"],
             "error_count": status["error_count"],
+            "recent_error_count": recent_errors,
+            "error_window_seconds": ERROR_WINDOW_SEC,
             "connections": {
                 "redis": status["redis_connected"],
                 "database": status["db_connected"],

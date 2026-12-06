@@ -820,6 +820,11 @@ class RTSPToRedis(RTSPServiceStatusMixin):
             reasons.append("capture picture is frozen")
         if not input_fps_ok:
             reasons.append("input FPS is below the readiness floor")
+        if not warming_up and not health_status["healthy"]:
+            reasons.append(
+                f"{health_status['recent_error_count']} errors in the last "
+                f"{health_status['error_window_seconds']:.0f}s or a stale status heartbeat"
+            )
 
         ready = bool(
             not warming_up
@@ -867,6 +872,8 @@ class RTSPToRedis(RTSPServiceStatusMixin):
             "input_fps_min": RTSP_MIN_INPUT_FPS,
             "input_fps_ok": input_fps_ok,
             "low_input_fps_seconds": round(low_input_fps_sec, 1),
+            "recent_error_count": health_status["recent_error_count"],
+            "error_count": health_status["error_count"],
             "source_generation": self.source_generation,
             "last_capture_seq": self.last_capture_seq,
             "last_capture_ts": self.last_capture_ts,
