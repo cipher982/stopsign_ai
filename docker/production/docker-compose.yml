@@ -69,7 +69,7 @@ services:
       SOURCE_COMMIT: ${SOURCE_COMMIT:-unknown}
       PROJECT_IDENTITY: ${PROJECT_IDENTITY:-is844go80k088kcgo88s8cs8}
       # OpenCV pool workers yield-spin after every parallel op (resize, blend);
-      # at 14 fps that spin cost ~0.3-0.9 cores with no latency gain (2026-12-05).
+      # at 14 fps that spin cost ~0.5 cores with no latency gain (2026-12-05).
       OPENCV_THREAD_POOL_ACTIVE_WAIT_WORKER: ${OPENCV_THREAD_POOL_ACTIVE_WAIT_WORKER:-0}
       # Run on EPYC 7B13 CPU so RTX 3090 GPU 0 can idle in P8 (~23 W) instead of
       # staying pinned in P2 (~120 W) 24/7 at 0% utilization.
@@ -79,12 +79,14 @@ services:
       # Detect only around the stop zone and lines (padded by YOLO_ROI_PAD_PX raw px); off = whole frame.
       YOLO_ROI: ${YOLO_ROI:-on}
       YOLO_ROI_PAD_PX: ${YOLO_ROI_PAD_PX:-300}
-    # Pin to 4 physical cores (8 SMT threads) on NUMA node 3. Unpinned, OpenCV
+    # Pin to 8 physical cores (16 SMT threads) on NUMA node 3. Unpinned, OpenCV
     # sizes its pool to all 128 CPUs and the per-frame resize wakes ~32 workers
-    # that yield-spin between frames (~1.3 cores of waste, measured 2026-12-05);
-    # TBB and OpenBLAS pools also size to the visible CPUs. OpenVINO still runs
+    # that yield-spin between frames; TBB and OpenBLAS pools also size to the
+    # visible CPUs. Pinning cut the analyzer from 3.9 to 3.2 cores and inference
+    # from 38 to 31-36 ms (2026-12-05). 8 CPUs was enough on average but other
+    # jobs scheduled onto them caused short output-fps dips. OpenVINO still runs
     # 4 inference threads (YOLO_CPU_THREADS).
-    cpuset: ${VIDEO_ANALYZER_CPUSET:-56-59,120-123}
+    cpuset: ${VIDEO_ANALYZER_CPUSET:-56-63,120-127}
     volumes:
       - config-dir:/app/config
       - storage-dir:/app/data  # Shared volume for local vehicle images
