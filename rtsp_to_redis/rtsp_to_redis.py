@@ -681,78 +681,85 @@ class RTSPToRedis(RTSPServiceStatusMixin):
                 frame_time = 1 / self.fps
                 last_frame_time = time.time()
 
+                is_file_source = self.rtsp_url.startswith("file://")
                 while not self.should_stop.is_set():
-                    current_time = time.time()
-                    elapsed_time = current_time - last_frame_time
-
-                    if elapsed_time >= frame_time:
+                    if is_file_source:
+                        current_time = time.time()
+                        elapsed_time = current_time - last_frame_time
+                        if elapsed_time < frame_time:
+                            time.sleep(frame_time - elapsed_time)
+                            continue
                         ret, frame = cap.read()
                         if not ret:
-                            # Handle end of video file by looping back to start
-                            if self.rtsp_url.startswith("file://"):
-                                logger.info("End of video file reached. Looping back to start.")
-                                cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
-                                ret, frame = cap.read()
-                                if not ret:
-                                    logger.error("Failed to read frame after reset. Reinitializing capture.")
-                                    # RTSP errors tracked in OpenTelemetry
-                                    break
-                            else:
-                                logger.warning("Failed to read frame. Reinitializing capture.")
-                                # RTSP errors tracked in OpenTelemetry
+                            logger.info("End of video file reached. Looping back to start.")
+                            cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                            ret, frame = cap.read()
+                            if not ret:
+                                logger.error("Failed to read frame after reset. Reinitializing capture.")
                                 break
-
-                        frame_ts = time.time()
-
-                        # Frame arrival is recorded first, with the timestamp of the
-                        # frame that just arrived: the rate is recomputed from actual
-                        # arrival times rather than a bucket, so a stream that has
-                        # recovered clears the degraded state before the guard acts.
-                        self._record_arrival(frame_ts)
-
-                        capture_ts = frame_ts
-                        self.source_seq += 1
-                        self.last_capture_seq = self.source_seq
-                        self.last_capture_ts = capture_ts
-                        self._update_freeze_state(frame, capture_ts)
-                        self._exit_if_ingest_degraded(capture_ts)
-
-                        reconnect_reason = self._reconnect_reason(capture_ts)
-                        if reconnect_reason:
-                            logger.error(
-                                "Forcing RTSP reconnect: %s (freeze_age=%.1fs, input_fps=%.2f, cooldown=%.0fs)",
-                                reconnect_reason,
-                                self.freeze_age_sec,
-                                self.last_input_fps,
-                                RTSP_FREEZE_RECONNECT_COOLDOWN_SEC,
-                            )
-                            self._record_rtsp_reconnect()
+                    else:
+                        # Drain the live RTSP stream at its native FPS (e.g. 20 fps) so
+                        # go2rtc's TCP send buffer never backpressures or drops H.264
+                        # packets, then decode/publish at the target self.fps (15 fps).
+                        if not cap.grab():
+                            logger.warning("Failed to read frame. Reinitializing capture.")
+                            break
+                        current_time = time.time()
+                        if current_time - last_frame_time < frame_time:
+                            continue
+                        ret, frame = cap.retrieve()
+                        if not ret:
+                            logger.warning("Failed to retrieve frame. Reinitializing capture.")
                             break
 
-                        if not self.frame_queue.full():
-                            self.frame_queue.put(
-                                (
-                                    frame,
-                                    capture_ts,
-                                    frame_ts,
-                                    self.source_seq,
-                                    self.source_generation,
-                                    RELEASE_GENERATION,
-                                )
+                    frame_ts = time.time()
+
+                    # Frame arrival is recorded first, with the timestamp of the
+                    # frame that just arrived: the rate is recomputed from actual
+                    # arrival times rather than a bucket, so a stream that has
+                    # recovered clears the degraded state before the guard acts.
+                    self._record_arrival(frame_ts)
+
+                    capture_ts = frame_ts
+                    self.source_seq += 1
+                    self.last_capture_seq = self.source_seq
+                    self.last_capture_ts = capture_ts
+                    self._update_freeze_state(frame, capture_ts)
+                    self._exit_if_ingest_degraded(capture_ts)
+
+                    reconnect_reason = self._reconnect_reason(capture_ts)
+                    if reconnect_reason:
+                        logger.error(
+                            "Forcing RTSP reconnect: %s (freeze_age=%.1fs, input_fps=%.2f, cooldown=%.0fs)",
+                            reconnect_reason,
+                            self.freeze_age_sec,
+                            self.last_input_fps,
+                            RTSP_FREEZE_RECONNECT_COOLDOWN_SEC,
+                        )
+                        self._record_rtsp_reconnect()
+                        break
+
+                    if not self.frame_queue.full():
+                        self.frame_queue.put(
+                            (
+                                frame,
+                                capture_ts,
+                                frame_ts,
+                                self.source_seq,
+                                self.source_generation,
+                                RELEASE_GENERATION,
                             )
-                        else:
-                            logger.warning("Frame queue is full. Dropping frame.")
-                            self.record_frame_drop()
-
-                        last_frame_time = current_time
-
-                        # Log status periodically
-                        if current_time - last_log_time >= log_interval:
-                            self.log_status_summary()
-                            last_log_time = current_time
-
+                        )
                     else:
-                        time.sleep(frame_time - elapsed_time)
+                        logger.warning("Frame queue is full. Dropping frame.")
+                        self.record_frame_drop()
+
+                    last_frame_time = current_time
+
+                    # Log status periodically
+                    if current_time - last_log_time >= log_interval:
+                        self.log_status_summary()
+                        last_log_time = current_time
 
             except RedisError as e:
                 logger.error(f"Redis error: {str(e)}")
