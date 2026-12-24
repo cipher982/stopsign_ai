@@ -754,7 +754,9 @@ class RTSPToRedis(RTSPServiceStatusMixin):
                         logger.warning("Frame queue is full. Dropping frame.")
                         self.record_frame_drop()
 
-                    last_frame_time = current_time
+                    # Advance by frame_time (not current_time) so a 20 fps live source
+                    # does not quantize down to 10 fps against a 66.7 ms interval.
+                    last_frame_time = max(last_frame_time + frame_time, current_time - frame_time)
 
                     # Log status periodically
                     if current_time - last_log_time >= log_interval:
