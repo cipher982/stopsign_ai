@@ -1,0 +1,14 @@
+# Stream Debug Harness (Aug 2026)
+
+Investigated "live feed jumps multi-seconds, image never freezes". Root cause (proven by CDP fault injection): **failed HLS segment deliveries on the viewer's network path create holes in the MSE buffer; hls.js's GapController seeks over the hole instantly (`bufferSeekOverHole`), so playback jumps 7-8s in one frame with no freeze.** The server pipeline is exonerated (rtsp 15fps steady, ffmpeg dup 0%, all segment numbers present). The white overlay timestamp = capture time; both overlays are burned into the same frames, so a jump shows in the picture too.
+
+Custom tools (shipped in repo, all in `main`):
+
+| Tool | Where | Purpose |
+|---|---|---|
+| Harness page | `static/debug-harness.html` → `/static/debug-harness.html` | Production-identical hls.js player logging every rendered frame (`requestVideoFrameCallback`), 500ms state (with visibility/focus), hls events, per-segment fetch timing, playlist snapshots, canvas ring (2s cadence), skip detector (>1.5s mediaTime jump), scene-cut detector, `MARK JUMP` button, auto-POST every 60s to `/debug/harness/log`. Exposes `window.__harness.{log,mark,readout}` for live pull. Same origin as the stream (no CORS). |
+| Log endpoint | `stopsign/web/routes/debug_api.py` → `POST /debug/harness/log` | Persists captures to `/app/data/debug-logs/` (storage-dir volume). Gated by `require_debug_admin`: 404 unless `STOPSIGN_ENABLE_DEBUG=true`, then a `STOPSIGN_ADMIN_TOKEN` bearer. |
+| Server logger | `scripts/debug_server_logger.py` (in web image via `COPY scripts`) | Every 2s: Redis queue depths, ffmpeg health key (dup/fps), analyzer last-frame age, HLS segment production. Run: `docker exec -d <web_server> python scripts/debug_server_logger.py --seconds 900 --interval 2` (detach survives ssh exit; dies with container restart). |
+| Analyzer | `scripts/debug_harness_analyze.py` (local) | Merges browser + server logs; re-derives skips from rvfc; classifies `pipeline_gap` (server dup>10% / analyzer age>3s) vs `fetch_gap` (segments missing/slow near skip) vs `render_skip`. `--epoch` flags capture-time of mediaTime 0 (OCR a frameSnap); `--export-snaps` dumps snapshots for OCR. |
+
+Capture flow: open `<origin>/static/debug-harness.html` on the same origin you watch (the site or the host directly) and paste `STOPSIGN_ADMIN_TOKEN` into its token field (kept in that tab's sessionStorage; saves also need `STOPSIGN_ENABLE_DEBUG=true` on the web server), start the server logger, let it run past what you're investigating, then pull `/app/data/debug-logs/harness_*.json` + `server_*.jsonl` and run the analyzer. Known gotchas: browser `keepalive` fetch caps at 64KB (auto-save must not use keepalive); occluded Chrome windows pause video and resume with a ~100s live-edge seek (real-world trigger for the same symptom); `PerformanceResourceTiming.duration` is ms; hls.js 1.6 load stats live under `stats.loading.{start,end}` (legacy `trequest/tload` are dead).
