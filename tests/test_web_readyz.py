@@ -1,27 +1,26 @@
-import asyncio
-import json
-from types import SimpleNamespace
-
 import pytest
+from fastapi.testclient import TestClient
 
 from stopsign.web.app import app
 from stopsign.web.routes import health
 
 
-def test_readyz_route_supports_get_and_head():
-    matching_routes = [route for route in app.routes if getattr(route, "path", None) == "/readyz"]
-
-    assert len(matching_routes) == 1
-    assert matching_routes[0].methods == {"GET", "HEAD"}
-
-
-def test_readyz_returns_monitor_payload(monkeypatch: pytest.MonkeyPatch):
+@pytest.fixture
+def client(monkeypatch: pytest.MonkeyPatch) -> TestClient:
     monkeypatch.setattr(health, "_check_database", lambda db, query: None)
     monkeypatch.setattr(app.state, "db", object(), raising=False)
-    request = SimpleNamespace(app=app)
-    route = next(route for route in app.routes if getattr(route, "path", None) == "/readyz")
-    response = asyncio.run(route.endpoint(request))
-    payload = json.loads(response.body)
+    return TestClient(app)
+
+
+def test_readyz_route_supports_get_and_head(client: TestClient):
+    assert client.get("/readyz").status_code == 200
+    assert client.head("/readyz").status_code == 200
+    assert client.post("/readyz").status_code == 405
+
+
+def test_readyz_returns_monitor_payload(client: TestClient):
+    response = client.get("/readyz")
+    payload = response.json()
 
     assert response.status_code == 200
     assert response.headers["cache-control"] == "no-store"

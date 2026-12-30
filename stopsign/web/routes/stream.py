@@ -14,7 +14,7 @@ router = APIRouter()
 
 @router.get("/load-video")
 async def load_video(request: Request):
-    return templates.TemplateResponse("partials/video.html", {"request": request})
+    return templates.TemplateResponse(request, "partials/video.html", {"request": request})
 
 
 @router.get("/check-stream", dependencies=[Depends(require_debug_admin)])

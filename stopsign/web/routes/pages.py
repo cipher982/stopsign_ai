@@ -94,6 +94,7 @@ async def home(request: Request):
             logger.warning(f"Failed to pre-fetch homepage recent passes: {e}")
 
     return templates.TemplateResponse(
+        request,
         "home.html",
         {
             "request": request,
@@ -177,6 +178,7 @@ async def pass_detail(request: Request, pass_id: int):
             }
 
         return templates.TemplateResponse(
+            request,
             "pass_detail.html",
             {
                 "request": request,
@@ -207,6 +209,7 @@ async def pass_detail(request: Request, pass_id: int):
 async def records(request: Request):
     meta = PAGE_METADATA["records"]
     return templates.TemplateResponse(
+        request,
         "records.html",
         {
             "request": request,
@@ -224,6 +227,7 @@ async def records(request: Request):
 async def vehicles(request: Request):
     meta = PAGE_METADATA["vehicles"]
     return templates.TemplateResponse(
+        request,
         "vehicles.html",
         {
             "request": request,
@@ -368,6 +372,7 @@ async def about(request: Request):
     ]
 
     return templates.TemplateResponse(
+        request,
         "about.html",
         {
             "request": request,
@@ -465,6 +470,7 @@ async def debug_page(request: Request):
     if redirect is not None:
         return redirect
     return templates.TemplateResponse(
+        request,
         "debug.html",
         {
             "request": request,
@@ -480,6 +486,7 @@ async def debug_perf_page(request: Request):
     if redirect is not None:
         return redirect
     return templates.TemplateResponse(
+        request,
         "debug_perf.html",
         {
             "request": request,
@@ -492,6 +499,7 @@ async def debug_perf_page(request: Request):
 @router.get("/statistics")
 async def statistics(request: Request):
     return templates.TemplateResponse(
+        request,
         "statistics.html",
         {
             "request": request,

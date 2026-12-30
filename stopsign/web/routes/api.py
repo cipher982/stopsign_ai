@@ -65,6 +65,7 @@ async def get_live_stats(request: Request):
         violation_count = total_passes_24h - int(total_passes_24h * compliance_rate / 100)
 
         return templates.TemplateResponse(
+            request,
             "partials/live_stats.html",
             {
                 "request": request,
@@ -91,6 +92,7 @@ async def get_recent_vehicle_passes(request: Request):
         passes = build_recent_pass_items(db, recent_passes)
 
         return templates.TemplateResponse(
+            request,
             "partials/recent_passes.html",
             {
                 "request": request,
@@ -131,6 +133,7 @@ async def get_worst_passes(request: Request):
         n = len(worst_speed_passes)
 
         return templates.TemplateResponse(
+            request,
             "partials/pass_list.html",
             {
                 "request": request,
@@ -178,6 +181,7 @@ async def get_best_passes(request: Request):
         n = len(best_speed_passes)
 
         return templates.TemplateResponse(
+            request,
             "partials/pass_list.html",
             {
                 "request": request,
@@ -266,6 +270,7 @@ async def api_behavior(request: Request):
     prior_avg = round(sum(w["viol_pct"] for w in prior) / len(prior), 1) if prior else None
 
     return templates.TemplateResponse(
+        request,
         "partials/behavior.html",
         {
             "request": request,
@@ -296,6 +301,7 @@ async def api_vehicles_summary(request: Request):
                 self.coverage_pct = d["coverage_pct"]
 
         return templates.TemplateResponse(
+            request,
             "partials/vehicle_summary.html",
             {
                 "request": request,
@@ -325,6 +331,7 @@ async def api_vehicles_types(request: Request):
             for item in items
         ]
         return templates.TemplateResponse(
+            request,
             "partials/bar_chart.html",
             {
                 "request": request,
@@ -361,6 +368,7 @@ async def api_vehicles_colors(request: Request):
             for item in items
         ]
         return templates.TemplateResponse(
+            request,
             "partials/bar_chart.html",
             {
                 "request": request,
@@ -395,6 +403,7 @@ async def api_vehicles_make_models(request: Request):
             for item in items
         ]
         return templates.TemplateResponse(
+            request,
             "partials/make_models.html",
             {
                 "request": request,
@@ -432,6 +441,7 @@ async def api_vehicles_gallery(request: Request):
             )
 
         return templates.TemplateResponse(
+            request,
             "partials/gallery.html",
             {
                 "request": request,
